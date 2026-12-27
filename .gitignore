@@ -23,8 +23,8 @@ _*.txt
 _*.xml
 _*.ps1
 _*.log
-*-MusicMan*.xml
 
+.claude/settings.local.json
 .secrets
 
 .DS_Store

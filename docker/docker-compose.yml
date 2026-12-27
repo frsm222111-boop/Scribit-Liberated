@@ -4,6 +4,10 @@ services:
       context: ..
       dockerfile: docker/Dockerfile
     container_name: scribit-firmware-builder
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     volumes:
       - ../:/workspace/source:ro  # Read-only source code
       - ./builds:/workspace/builds:rw  # Build output directory

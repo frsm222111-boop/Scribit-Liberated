@@ -46,9 +46,11 @@ Extract to `C:\Users\Kent\arduino-cli\`
 
 ### 1.2 Add board URLs
 
+> **Security Note:** Do **not** use the defunct `briki.org` URL (it redirects to HTML and carries domain-takeover risk). Use the vendored `boards/package_briki_index.json` from this repository.
+
 ```powershell
 cd C:\Users\Kent\arduino-cli
-.\arduino-cli config add board_manager.additional_urls https://www.briki.org/download/resources/package_briki_index.json https://dl.espressif.com/dl/package_esp32_dev_index.json
+.\arduino-cli config add board_manager.additional_urls file:///path/to/Scribit-Liberated/boards/package_briki_index.json https://dl.espressif.com/dl/package_esp32_dev_index.json
 .\arduino-cli core update-index
 ```
 
@@ -86,10 +88,10 @@ cp "C:\Users\Kent\unbrickit\ExtraFile\SERCOM.cpp" "C:\Users\Kent\AppData\Local\A
 The unbrickit app looks for firmware in `gui-app\resources\firmware\`. Build output goes there directly (see Step 2).
 
 If doing manual flash, download from GitHub releases:
-- https://github.com/karimi/unbrickit/releases/latest
+- https://github.com/frsm222111-boop/Scribit-Liberated/releases/latest
 
-Download: `ScribitESP.ino.bin`, `MK4duo.ino.bin`, `ScribitESP.ino.partitions.bin`
-to `C:\Users\Kent\unbrickit\gui-app\resources\firmware\`
+Download: `ScribitESP.ino.bin`, `espota.py`, and (if needed) `MK4duo.ino.bin`
+to `<repo>\gui-app\resources\firmware\`
 
 ---
 
@@ -151,11 +153,9 @@ Start-Sleep 15
 python "C:\Users\Kent\unbrickit\gui-app\resources\python\espota.py" -i 192.168.240.1 -p 3232 -c -f "C:\Users\Kent\unbrickit\gui-app\resources\firmware\MK4duo.ino.bin"
 ```
 
-### 4.3 Flash ESP32 partitions (SPIFFS)
+### 4.3 Do NOT flash `partitions.bin` with `-s`
 
-```powershell
-python "C:\Users\Kent\unbrickit\gui-app\resources\python\espota.py" -i 192.168.240.1 -p 3232 -s -f "C:\Users\Kent\unbrickit\gui-app\resources\firmware\ScribitESP.ino.partitions.bin"
-```
+> **WARNING:** Do **not** run `espota.py -s -f ScribitESP.ino.partitions.bin`. The `-s` flag writes to the SPIFFS data partition (not the partition table at `0x8000`) and corrupts SPIFFS. The web UI is embedded inside `ScribitESP.ino.bin`, so no SPIFFS upload is needed. See `docs/FLASHING.md` for full OTA-entry instructions (hold the LED button through power-on for local-mode units).
 
 ### 4.4 Wait for reboot and verify
 

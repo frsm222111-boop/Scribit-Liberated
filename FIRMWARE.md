@@ -146,9 +146,9 @@ docker-compose -f docker/docker-compose.yml run --rm scribit-firmware \
 3. Flash ESP32 firmware:
    - Use OTA tool from Arduino IDE (Connect to `192.168.240.1` on port `3232` without a password.)
    - or these python commands:
-   - `python ~/Library/Arduino15/packages/briki/hardware/mbc-wb/2.0.0/tools/espota.py -i 192.168.240.1 -p 3232 -f docker/builds/ScribitESP.ino.bin`
-   - `python ~/Library/Arduino15/packages/briki/hardware/mbc-wb/2.0.0/tools/espota.py -i 192.168.240.1 -p 3232 -c -f docker/builds/MK4duo.ino.bin`
-   - `python ~/Library/Arduino15/packages/briki/hardware/mbc-wb/2.0.0/tools/espota.py -i 192.168.240.1 -p 3232 -s -f docker/builds/ScribitESP.ino.partitions.bin`
+   - `python gui-app/resources/python/espota.py -i 192.168.240.1 -p 3232 -f docker/builds/ScribitESP.ino.bin`
+   - `python gui-app/resources/python/espota.py -i 192.168.240.1 -p 3232 -c -f docker/builds/MK4duo.ino.bin`
+   - *(Do **NOT** flash `ScribitESP.ino.partitions.bin` with `-s`: `-s` writes the SPIFFS data partition and corrupts it. The web UI is embedded in `ScribitESP.ino.bin`.)*
 
 4. Device reboots automatically
 

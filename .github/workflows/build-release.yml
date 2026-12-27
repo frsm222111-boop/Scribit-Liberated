@@ -11,6 +11,9 @@ name: Build and Release
 on:
   workflow_dispatch:  # manual trigger only — see note above
 
+permissions:
+  contents: read
+
 jobs:
   build-firmware:
     name: Build Firmware
@@ -84,7 +87,7 @@ jobs:
 
       - name: Install dependencies
         working-directory: gui-app
-        run: npm install
+        run: npm ci
 
       - name: Build Electron app
         working-directory: gui-app
@@ -94,15 +97,11 @@ jobs:
         if: matrix.os == 'macos-latest'
         working-directory: gui-app
         run: npm run dist
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Package app (Windows)
         if: matrix.os == 'windows-latest'
         working-directory: gui-app
         run: npm run dist
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload macOS installer
         if: matrix.os == 'macos-latest'
@@ -122,6 +121,8 @@ jobs:
     name: Create Release
     needs: build-app
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Download all artifacts
