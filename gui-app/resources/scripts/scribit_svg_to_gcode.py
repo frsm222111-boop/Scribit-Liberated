@@ -28,8 +28,25 @@ Note: Multi-color pen switching disabled - all colors use Pen 1
 
 import math
 import argparse
+import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+MAX_SVG_BYTES = 10 * 1024 * 1024  # 10 MB
+MAX_ARC_STEPS = 2000
+_DTD_PATTERN = re.compile(rb'<!(?:DOCTYPE|ENTITY)\b', re.IGNORECASE)
+
+
+def _parse_svg_safely(svg_file):
+    """Parse an SVG file with size limits and DTD/entity rejection (defends against XML DoS)."""
+    svg_path = Path(svg_file)
+    size = svg_path.stat().st_size
+    if size > MAX_SVG_BYTES:
+        raise ValueError(f"SVG file exceeds maximum allowed size ({MAX_SVG_BYTES} bytes)")
+    raw = svg_path.read_bytes()
+    if _DTD_PATTERN.search(raw):
+        raise ValueError("SVG files containing DOCTYPE or ENTITY declarations are rejected for security")
+    return ET.fromstring(raw)
 
 def calculate_position(anchor_distance, left_length, right_length, gondola_width=105, gondola_height_offset=52.5):
     """Calculate (x, y) position from string lengths, accounting for gondola geometry.
@@ -132,7 +149,6 @@ def get_svg_scale_factor(root):
     physical_width_mm = None
     if width_str:
         # Extract number and unit
-        import re
         match = re.match(r'([\d.]+)(\w*)', width_str.strip())
         if match:
             value = float(match.group(1))
@@ -165,8 +181,7 @@ def parse_svg_paths(svg_file):
         - paths: List of (path_d, pen_number) tuples
         - svg_scale_factor: Scale factor to convert SVG units to mm
     """
-    tree = ET.parse(svg_file)
-    root = tree.getroot()
+    root = _parse_svg_safely(svg_file)
 
     # Get SVG unit scale factor
     svg_scale_factor = get_svg_scale_factor(root)
@@ -269,8 +284,11 @@ def svg_arc_to_center(x1, y1, x2, y2, rx, ry, phi, fa, fs):
 
     # Step 2: Compute center
     sign = -1 if fa == fs else 1
-    sq = max(0, (rx * ry) ** 2 - (rx * y1p) ** 2 - (ry * x1p) ** 2)
-    sq = sign * math.sqrt(sq / ((rx * y1p) ** 2 + (ry * x1p) ** 2))
+    denom = (rx * y1p) ** 2 + (ry * x1p) ** 2
+    if denom <= 0 or rx == 0 or ry == 0:
+        return (x1 + x2) / 2, (y1 + y2) / 2, abs(rx), abs(ry), 0.0, 0.0
+    sq = max(0.0, (rx * ry) ** 2 - denom)
+    sq = sign * math.sqrt(sq / denom)
 
     cxp = sq * rx * y1p / ry
     cyp = -sq * ry * x1p / rx
@@ -282,7 +300,10 @@ def svg_arc_to_center(x1, y1, x2, y2, rx, ry, phi, fa, fs):
     def angle_between(ux, uy, vx, vy):
         dot = ux * vx + uy * vy
         mod = math.sqrt((ux ** 2 + uy ** 2) * (vx ** 2 + vy ** 2))
-        rad = math.acos(dot / mod)
+        if mod == 0:
+            return 0.0
+        cos_val = max(-1.0, min(1.0, dot / mod))
+        rad = math.acos(cos_val)
         return rad if (ux * vy - uy * vx) >= 0 else -rad
 
     theta1 = angle_between(1, 0, (x1p - cxp) / rx, (y1p - cyp) / ry)
@@ -506,11 +527,16 @@ def parse_path_to_points(path_data, resolution=5.0, svg_scale_factor=1.0):
             i += 3
 
         elif cmd == 'A':  # Arc (absolute)
-            rx, ry = float(commands[i + 1]), float(commands[i + 2])
+            if i + 7 >= len(commands):
+                break
+            rx, ry = abs(float(commands[i + 1])), abs(float(commands[i + 2]))
             x_axis_rot = float(commands[i + 3]) * math.pi / 180
             large_arc = int(float(commands[i + 4]))
             sweep = int(float(commands[i + 5]))
             x, y = float(commands[i + 6]), float(commands[i + 7])
+
+            if not all(math.isfinite(v) for v in (rx, ry, x_axis_rot, x, y)):
+                raise ValueError("Non-finite SVG arc parameter")
 
             if rx == 0 or ry == 0:
                 # Degenerate to line
@@ -519,7 +545,8 @@ def parse_path_to_points(path_data, resolution=5.0, svg_scale_factor=1.0):
                 cx, cy, rx, ry, theta1, dtheta = svg_arc_to_center(
                     current_x, current_y, x, y, rx, ry, x_axis_rot, large_arc, sweep
                 )
-                steps = max(10, int(abs(dtheta) * max(rx, ry) / resolution))
+                safe_res = max(float(resolution), 0.1)
+                steps = min(MAX_ARC_STEPS, max(10, int(abs(dtheta) * max(rx, ry) / safe_res)))
                 for j in range(1, steps + 1):
                     t = theta1 + (j / steps) * dtheta
                     px, py = ellipse_point(cx, cy, rx, ry, x_axis_rot, t)
@@ -530,11 +557,16 @@ def parse_path_to_points(path_data, resolution=5.0, svg_scale_factor=1.0):
             i += 8
 
         elif cmd == 'a':  # Arc (relative)
-            rx, ry = float(commands[i + 1]), float(commands[i + 2])
+            if i + 7 >= len(commands):
+                break
+            rx, ry = abs(float(commands[i + 1])), abs(float(commands[i + 2]))
             x_axis_rot = float(commands[i + 3]) * math.pi / 180
             large_arc = int(float(commands[i + 4]))
             sweep = int(float(commands[i + 5]))
             x, y = current_x + float(commands[i + 6]), current_y + float(commands[i + 7])
+
+            if not all(math.isfinite(v) for v in (rx, ry, x_axis_rot, x, y)):
+                raise ValueError("Non-finite SVG arc parameter")
 
             if rx == 0 or ry == 0:
                 points.append((x, y, True))
@@ -542,7 +574,8 @@ def parse_path_to_points(path_data, resolution=5.0, svg_scale_factor=1.0):
                 cx, cy, rx, ry, theta1, dtheta = svg_arc_to_center(
                     current_x, current_y, x, y, rx, ry, x_axis_rot, large_arc, sweep
                 )
-                steps = max(10, int(abs(dtheta) * max(rx, ry) / resolution))
+                safe_res = max(float(resolution), 0.1)
+                steps = min(MAX_ARC_STEPS, max(10, int(abs(dtheta) * max(rx, ry) / safe_res)))
                 for j in range(1, steps + 1):
                     t = theta1 + (j / steps) * dtheta
                     px, py = ellipse_point(cx, cy, rx, ry, x_axis_rot, t)

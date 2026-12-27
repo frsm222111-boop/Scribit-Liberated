@@ -8,10 +8,15 @@
 const fs = require('fs')
 const path = require('path')
 
-// Read version from package.json
+// Read version from package.json and validate strict semver before C++ header emission
 const packagePath = path.join(__dirname, '../gui-app/package.json')
 const packageJson = JSON.parse(fs.readFileSync(packagePath, 'utf8'))
 const version = packageJson.version
+
+if (typeof version !== 'string' || !/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(version)) {
+  console.error(`Invalid semver version in package.json: ${String(version)}`)
+  process.exit(1)
+}
 
 // Generate C++ header file
 const headerContent = `// Auto-generated from package.json version

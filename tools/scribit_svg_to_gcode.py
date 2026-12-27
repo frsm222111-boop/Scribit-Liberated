@@ -46,11 +46,45 @@ Color to Pen Mapping:
 
 import math
 import argparse
+import ipaddress
 import xml.etree.ElementTree as ET
 import re
 import urllib.request
 import urllib.error
 from pathlib import Path
+
+MAX_SVG_BYTES = 10 * 1024 * 1024  # 10 MB
+MAX_ARC_STEPS = 2000
+MAX_SEGMENTS_PER_MOVE = 10000
+_DTD_PATTERN = re.compile(rb'<!(?:DOCTYPE|ENTITY)\b', re.IGNORECASE)
+
+
+def _parse_svg_safely(svg_file):
+    """Parse an SVG file with size limits and DTD/entity rejection (defends against XML DoS)."""
+    svg_path = Path(svg_file)
+    size = svg_path.stat().st_size
+    if size > MAX_SVG_BYTES:
+        raise ValueError(f"SVG file exceeds maximum allowed size ({MAX_SVG_BYTES} bytes)")
+    raw = svg_path.read_bytes()
+    if _DTD_PATTERN.search(raw):
+        raise ValueError("SVG files containing DOCTYPE or ENTITY declarations are rejected for security")
+    return ET.fromstring(raw)
+
+
+def _is_allowed_device_ip(ip_str):
+    """Validate that target IP is a private or link-local IPv4 address (excluding cloud metadata)."""
+    try:
+        ip_obj = ipaddress.IPv4Address(ip_str.strip())
+    except ValueError:
+        return False
+    if ip_obj == ipaddress.IPv4Address("169.254.169.254"):
+        return False
+    return ip_obj.is_private or ip_obj.is_link_local
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirects blocked ({msg})", headers, fp)
 
 def calculate_position(anchor_distance, left_length, right_length):
     """Calculate (x, y) position from string lengths."""
@@ -150,8 +184,7 @@ def parse_svg_paths(svg_file):
     Returns:
         List of (path_d, pen_number) tuples
     """
-    tree = ET.parse(svg_file)
-    root = tree.getroot()
+    root = _parse_svg_safely(svg_file)
 
     # Handle SVG namespace
     ns = {'svg': 'http://www.w3.org/2000/svg'}
@@ -251,8 +284,11 @@ def svg_arc_to_center(x1, y1, x2, y2, rx, ry, phi, fa, fs):
 
     # Step 2: Compute center
     sign = -1 if fa == fs else 1
-    sq = max(0, (rx * ry) ** 2 - (rx * y1p) ** 2 - (ry * x1p) ** 2)
-    sq = sign * math.sqrt(sq / ((rx * y1p) ** 2 + (ry * x1p) ** 2))
+    denom = (rx * y1p) ** 2 + (ry * x1p) ** 2
+    if denom <= 0 or rx == 0 or ry == 0:
+        return (x1 + x2) / 2, (y1 + y2) / 2, abs(rx), abs(ry), 0.0, 0.0
+    sq = max(0.0, (rx * ry) ** 2 - denom)
+    sq = sign * math.sqrt(sq / denom)
 
     cxp = sq * rx * y1p / ry
     cyp = -sq * ry * x1p / rx
@@ -264,7 +300,10 @@ def svg_arc_to_center(x1, y1, x2, y2, rx, ry, phi, fa, fs):
     def angle_between(ux, uy, vx, vy):
         dot = ux * vx + uy * vy
         mod = math.sqrt((ux ** 2 + uy ** 2) * (vx ** 2 + vy ** 2))
-        rad = math.acos(dot / mod)
+        if mod == 0:
+            return 0.0
+        cos_val = max(-1.0, min(1.0, dot / mod))
+        rad = math.acos(cos_val)
         return rad if (ux * vy - uy * vx) >= 0 else -rad
 
     theta1 = angle_between(1, 0, (x1p - cxp) / rx, (y1p - cyp) / ry)
@@ -484,11 +523,16 @@ def parse_path_to_points(path_data, resolution=5.0):
             i += 3
 
         elif cmd == 'A':  # Arc (absolute)
-            rx, ry = float(commands[i + 1]), float(commands[i + 2])
+            if i + 7 >= len(commands):
+                break
+            rx, ry = abs(float(commands[i + 1])), abs(float(commands[i + 2]))
             x_axis_rot = float(commands[i + 3]) * math.pi / 180
             large_arc = int(float(commands[i + 4]))
             sweep = int(float(commands[i + 5]))
             x, y = float(commands[i + 6]), float(commands[i + 7])
+
+            if not all(math.isfinite(v) for v in (rx, ry, x_axis_rot, x, y)):
+                raise ValueError("Non-finite SVG arc parameter")
 
             if rx == 0 or ry == 0:
                 # Degenerate to line
@@ -497,7 +541,8 @@ def parse_path_to_points(path_data, resolution=5.0):
                 cx, cy, rx, ry, theta1, dtheta = svg_arc_to_center(
                     current_x, current_y, x, y, rx, ry, x_axis_rot, large_arc, sweep
                 )
-                steps = max(10, int(abs(dtheta) * max(rx, ry) / resolution))
+                safe_res = max(float(resolution), 0.1)
+                steps = min(MAX_ARC_STEPS, max(10, int(abs(dtheta) * max(rx, ry) / safe_res)))
                 for j in range(1, steps + 1):
                     t = theta1 + (j / steps) * dtheta
                     px, py = ellipse_point(cx, cy, rx, ry, x_axis_rot, t)
@@ -508,11 +553,16 @@ def parse_path_to_points(path_data, resolution=5.0):
             i += 8
 
         elif cmd == 'a':  # Arc (relative)
-            rx, ry = float(commands[i + 1]), float(commands[i + 2])
+            if i + 7 >= len(commands):
+                break
+            rx, ry = abs(float(commands[i + 1])), abs(float(commands[i + 2]))
             x_axis_rot = float(commands[i + 3]) * math.pi / 180
             large_arc = int(float(commands[i + 4]))
             sweep = int(float(commands[i + 5]))
             x, y = current_x + float(commands[i + 6]), current_y + float(commands[i + 7])
+
+            if not all(math.isfinite(v) for v in (rx, ry, x_axis_rot, x, y)):
+                raise ValueError("Non-finite SVG arc parameter")
 
             if rx == 0 or ry == 0:
                 points.append((x, y, True))
@@ -520,7 +570,8 @@ def parse_path_to_points(path_data, resolution=5.0):
                 cx, cy, rx, ry, theta1, dtheta = svg_arc_to_center(
                     current_x, current_y, x, y, rx, ry, x_axis_rot, large_arc, sweep
                 )
-                steps = max(10, int(abs(dtheta) * max(rx, ry) / resolution))
+                safe_res = max(float(resolution), 0.1)
+                steps = min(MAX_ARC_STEPS, max(10, int(abs(dtheta) * max(rx, ry) / safe_res)))
                 for j in range(1, steps + 1):
                     t = theta1 + (j / steps) * dtheta
                     px, py = ellipse_point(cx, cy, rx, ry, x_axis_rot, t)
@@ -717,7 +768,8 @@ def svg_to_gcode(svg_file, anchor_distance, left_length, right_length,
             # travel moves don't draw, so they stay single.
             cur_x, cur_y = calculate_position(anchor_distance, current_L, current_R)
             seg_len = math.hypot(target_x - cur_x, target_y - cur_y)
-            n_seg = max(1, math.ceil(seg_len / segment_mm)) if pen_down else 1
+            safe_seg = max(float(segment_mm), 0.1)
+            n_seg = min(MAX_SEGMENTS_PER_MOVE, max(1, math.ceil(seg_len / safe_seg))) if pen_down else 1
             for s in range(1, n_seg + 1):
                 t = s / n_seg
                 ix = cur_x + (target_x - cur_x) * t
@@ -748,13 +800,18 @@ def upload_gcode(gcode_content, ip, quiet=False):
 
     Args:
         gcode_content: The g-code string to upload
-        ip: Device IP address
+        ip: Device IPv4 address (must be private/link-local)
         quiet: Suppress progress output
 
     Returns:
         True on success, False on failure
     """
-    url = f"http://{ip}:8888/upload"
+    if not isinstance(ip, str) or not _is_allowed_device_ip(ip):
+        print(f"Upload rejected: invalid or non-local device IPv4 address '{ip}'")
+        return False
+
+    clean_ip = str(ipaddress.IPv4Address(ip.strip()))
+    url = f"http://{clean_ip}:8888/upload"
 
     try:
         if not quiet:
@@ -767,28 +824,23 @@ def upload_gcode(gcode_content, ip, quiet=False):
             method='POST'
         )
 
-        # Use a callback to show progress
-        def progress_hook(block_num, block_size, total_size):
-            if total_size > 0 and not quiet:
-                progress = min(int(block_num * block_size * 100 / total_size), 100)
-                print(f"\rUploading... {progress}%", end='', flush=True)
-
-        with urllib.request.urlopen(req, timeout=30) as response:
+        opener = urllib.request.build_opener(_NoRedirectHandler)
+        with opener.open(req, timeout=30) as response:
             if not quiet:
-                print()  # Newline after progress
-            response_data = response.read().decode('utf-8')
+                print()
+            response_data = response.read(65536).decode('utf-8', errors='replace')
             if not quiet:
                 print(f"Device response: {response_data}")
             return True
 
     except urllib.error.HTTPError as e:
         if not quiet:
-            print()  # Newline after progress
+            print()
         print(f"HTTP Error {e.code}: {e.reason}")
         try:
-            error_body = e.read().decode('utf-8')
+            error_body = e.read(65536).decode('utf-8', errors='replace')
             print(f"Response: {error_body}")
-        except:
+        except Exception:
             pass
         return False
 
