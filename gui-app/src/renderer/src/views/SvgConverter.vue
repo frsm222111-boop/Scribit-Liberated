@@ -50,14 +50,15 @@
               <line x1="50" y1="100" :x2="devicePosition.x" :y2="devicePosition.y" stroke="#2ecc71" stroke-width="2" opacity="0.5"/>
               <line x1="750" y1="100" :x2="devicePosition.x" :y2="devicePosition.y" stroke="#9b59b6" stroke-width="2" opacity="0.5"/>
 
-              <!-- SVG Drawing Overlay (scaled to actual size) -->
-              <g v-if="svgContent" opacity="0.85" :transform="`translate(${devicePosition.x}, ${devicePosition.y}) scale(${diagramScale})`">
+              <!-- SVG Drawing Overlay (scaled to actual size; rendered via sandboxed Blob <img>) -->
+              <g v-if="svgPreviewUrl" opacity="0.85" :transform="`translate(${devicePosition.x}, ${devicePosition.y}) scale(${diagramScale})`">
                 <foreignObject x="-1000" y="-1000" width="2000" height="2000" overflow="visible">
                   <div
                     xmlns="http://www.w3.org/1999/xhtml"
                     class="svg-overlay"
-                    v-html="svgContent"
-                  ></div>
+                  >
+                    <img :src="svgPreviewUrl" class="svg-overlay-img" alt="SVG preview" />
+                  </div>
                 </foreignObject>
               </g>
 
@@ -182,7 +183,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, watch, nextTick } from 'vue'
+import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import ProgressBar from '../components/ProgressBar.vue'
 import DonationDialog from '../components/DonationDialog.vue'
@@ -193,6 +194,7 @@ const router = useRouter()
 
 const selectedFile = ref('')
 const svgContent = ref('')
+const svgPreviewUrl = ref('')
 const svgPhysicalWidth = ref(null) // Physical width in mm
 const svgPhysicalHeight = ref(null) // Physical height in mm
 const svgViewBoxWidth = ref(null) // ViewBox width in units
@@ -251,7 +253,7 @@ watch(pausedState, (newState) => {
 
 const selectedFileName = computed(() => {
   if (!selectedFile.value) return ''
-  return selectedFile.value.split('/').pop()
+  return selectedFile.value.split(/[/\\]/).pop()
 })
 
 const diagramScale = computed(() => {
@@ -283,14 +285,79 @@ const compensatedStrokeWidth = computed(() => {
   return strokeWidth
 })
 
-// Update stroke widths in SVG preview when scale changes
-watch([svgContent, compensatedStrokeWidth], async () => {
-  await nextTick()
-  const overlayElements = document.querySelectorAll('.svg-overlay path, .svg-overlay line, .svg-overlay polyline, .svg-overlay polygon, .svg-overlay circle, .svg-overlay ellipse, .svg-overlay rect')
-  const strokeWidth = compensatedStrokeWidth.value
-  overlayElements.forEach(el => {
-    el.style.strokeWidth = strokeWidth
-  })
+const SAFE_SVG_TAGS = new Set([
+  'svg', 'g', 'path', 'line', 'polyline', 'polygon', 'circle', 'ellipse', 'rect'
+])
+const SAFE_SVG_ATTRS = new Set([
+  'viewBox', 'width', 'height', 'd', 'x', 'y', 'x1', 'y1', 'x2', 'y2',
+  'cx', 'cy', 'r', 'rx', 'ry', 'points', 'transform', 'fill', 'fill-opacity',
+  'fill-rule', 'stroke', 'stroke-opacity', 'stroke-linecap', 'stroke-linejoin',
+  'stroke-dasharray', 'opacity'
+])
+const SVG_NS = 'http://www.w3.org/2000/svg'
+
+function sanitizeSvgToString(rawSvg, strokeWidth) {
+  const parser = new DOMParser()
+  const doc = parser.parseFromString(rawSvg, 'image/svg+xml')
+  const srcRoot = doc.documentElement
+  if (!srcRoot || srcRoot.nodeName.toLowerCase() !== 'svg' || doc.querySelector('parsererror')) {
+    return null
+  }
+
+  const outDoc = document.implementation.createDocument(SVG_NS, 'svg', null)
+  const outRoot = outDoc.documentElement
+
+  function copySafeNode(src, dst) {
+    for (const attr of Array.from(src.attributes)) {
+      const name = attr.name
+      if (!SAFE_SVG_ATTRS.has(name)) continue
+      const val = attr.value
+      // Reject CSS/URI injection in attribute values
+      if (/url\s*\(|javascript:|data:/i.test(val)) continue
+      dst.setAttribute(name, val)
+    }
+    const tag = src.localName.toLowerCase()
+    if (tag !== 'svg' && tag !== 'g') {
+      dst.setAttribute('stroke-width', String(strokeWidth))
+    }
+    for (const child of Array.from(src.children)) {
+      const childTag = child.localName.toLowerCase()
+      if (!SAFE_SVG_TAGS.has(childTag)) continue
+      const safeChild = outDoc.createElementNS(SVG_NS, childTag)
+      copySafeNode(child, safeChild)
+      dst.appendChild(safeChild)
+    }
+  }
+
+  copySafeNode(srcRoot, outRoot)
+  outRoot.setAttribute('xmlns', SVG_NS)
+
+  // Strip physical units from root width/height for preview scaling consistency
+  for (const dim of ['width', 'height']) {
+    const v = outRoot.getAttribute(dim)
+    if (v) {
+      const m = v.trim().match(/^([\d.]+)(?:mm|cm|in|pt|px)?$/i)
+      if (m) outRoot.setAttribute(dim, m[1])
+    }
+  }
+
+  return new XMLSerializer().serializeToString(outRoot)
+}
+
+function updateSvgPreviewBlob() {
+  if (svgPreviewUrl.value) {
+    URL.revokeObjectURL(svgPreviewUrl.value)
+    svgPreviewUrl.value = ''
+  }
+  if (!svgContent.value) return
+  const safeSvg = sanitizeSvgToString(svgContent.value, compensatedStrokeWidth.value)
+  if (!safeSvg) return
+  svgPreviewUrl.value = URL.createObjectURL(new Blob([safeSvg], { type: 'image/svg+xml' }))
+}
+
+// Rebuild sandboxed Blob preview when SVG content or scale changes
+watch([svgContent, compensatedStrokeWidth], () => {
+  updateSvgPreviewBlob()
 })
 
 // Check if configuration is valid
@@ -398,48 +465,41 @@ async function loadSvgContent(filePath) {
   try {
     const result = await window.electronAPI.readFile(filePath)
     if (result.success) {
-      // Parse physical dimensions from original SVG (before stripping units)
+      // Parse physical dimensions and viewBox via DOMParser (safe against ReDoS)
       const unitToMm = { mm: 1, cm: 10, in: 25.4, pt: 0.3528, px: 0.2646 }
+      const parsedDoc = new DOMParser().parseFromString(result.content, 'image/svg+xml')
+      const svgEl = parsedDoc.documentElement && parsedDoc.documentElement.localName === 'svg'
+        ? parsedDoc.documentElement
+        : null
 
-      const widthMatch = result.content.match(/width="([\d.]+)(mm|cm|in|pt|px)?"/)
-      if (widthMatch) {
-        const value = parseFloat(widthMatch[1])
-        const unit = widthMatch[2] || 'px'  // Default to px if no unit (matches Python)
-        svgPhysicalWidth.value = value * (unitToMm[unit] || 1)
-        svgStrippedWidth.value = value  // Numeric value that browser will use
-      } else {
-        svgPhysicalWidth.value = null
-        svgStrippedWidth.value = null
+      const parseDim = (raw) => {
+        if (!raw) return null
+        const m = raw.trim().match(/^([\d.]+)(mm|cm|in|pt|px)?$/i)
+        if (!m) return null
+        const value = parseFloat(m[1])
+        const unit = (m[2] || 'px').toLowerCase()
+        return Number.isFinite(value) ? { value, mm: value * (unitToMm[unit] || 1) } : null
       }
 
-      const heightMatch = result.content.match(/height="([\d.]+)(mm|cm|in|pt|px)?"/)
-      if (heightMatch) {
-        const value = parseFloat(heightMatch[1])
-        const unit = heightMatch[2] || 'px'  // Default to px if no unit (matches Python)
-        svgPhysicalHeight.value = value * (unitToMm[unit] || 1)
-        svgStrippedHeight.value = value  // Numeric value that browser will use
-      } else {
-        svgPhysicalHeight.value = null
-        svgStrippedHeight.value = null
-      }
+      const wInfo = svgEl ? parseDim(svgEl.getAttribute('width')) : null
+      svgPhysicalWidth.value = wInfo ? wInfo.mm : null
+      svgStrippedWidth.value = wInfo ? wInfo.value : null
 
-      // Parse viewBox to understand coordinate system
-      const viewBoxMatch = result.content.match(/viewBox="[\d.\s]+ [\d.\s]+ ([\d.]+) ([\d.]+)"/)
-      if (viewBoxMatch) {
-        svgViewBoxWidth.value = parseFloat(viewBoxMatch[1])
-        svgViewBoxHeight.value = parseFloat(viewBoxMatch[2])
+      const hInfo = svgEl ? parseDim(svgEl.getAttribute('height')) : null
+      svgPhysicalHeight.value = hInfo ? hInfo.mm : null
+      svgStrippedHeight.value = hInfo ? hInfo.value : null
+
+      const vbAttr = svgEl ? svgEl.getAttribute('viewBox') : null
+      const vbParts = vbAttr ? vbAttr.trim().split(/[\s,]+/).map(Number) : []
+      if (vbParts.length === 4 && vbParts.every(Number.isFinite) && vbParts[2] > 0 && vbParts[3] > 0) {
+        svgViewBoxWidth.value = vbParts[2]
+        svgViewBoxHeight.value = vbParts[3]
       } else {
         svgViewBoxWidth.value = null
         svgViewBoxHeight.value = null
       }
 
-      // Strip units (mm, cm, in, pt, px) from width/height for preview display
-      // This prevents SVGs with physical units from appearing incorrectly sized in browser
-      // The actual conversion still uses the original file with units
-      let content = result.content
-      content = content.replace(/width="([\d.]+)(mm|cm|in|pt|px)?"/g, 'width="$1"')
-      content = content.replace(/height="([\d.]+)(mm|cm|in|pt|px)?"/g, 'height="$1"')
-      svgContent.value = content
+      svgContent.value = result.content
       status.value = ''
     } else {
       status.value = 'Error reading file: ' + result.error
@@ -469,6 +529,18 @@ async function loadSample(sample) {
 
 onMounted(() => {
   loadSamples()
+})
+
+onUnmounted(() => {
+  stopPolling()
+  if (donationTimeout) {
+    clearTimeout(donationTimeout)
+    donationTimeout = null
+  }
+  if (svgPreviewUrl.value) {
+    URL.revokeObjectURL(svgPreviewUrl.value)
+    svgPreviewUrl.value = ''
+  }
 })
 
 async function pollDeviceStatus() {
@@ -742,7 +814,8 @@ function goToManualControl() {
   pointer-events: none;
 }
 
-.svg-overlay svg {
+.svg-overlay svg,
+.svg-overlay-img {
   max-width: 100%;
   max-height: 100%;
   width: auto;

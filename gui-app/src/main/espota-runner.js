@@ -1,6 +1,14 @@
 const { spawn } = require('child_process')
+const net = require('net')
 const path = require('path')
 const { app } = require('electron')
+
+const ALLOWED_FIRMWARE_FILES = new Set([
+  'ScribitESP.ino.bin',
+  'MK4duo.ino.bin'
+])
+const MAX_OUTPUT_BYTES = 1024 * 1024 // 1 MB
+const OTA_TIMEOUT_MS = 180 * 1000 // 3 minutes
 
 /**
  * Get path to bundled Python scripts
@@ -42,38 +50,59 @@ function getPythonRuntimePath() {
   return path.join(__dirname, '../../resources/python/runtime')
 }
 
+function isValidPort(port) {
+  const num = Number(port)
+  return Number.isInteger(num) && num >= 1 && num <= 65535
+}
+
+function redactArgsForLog(args) {
+  const redacted = []
+  for (let i = 0; i < args.length; i++) {
+    redacted.push(args[i])
+    if (args[i] === '-a' && i + 1 < args.length) {
+      redacted.push('[REDACTED]')
+      i++
+    }
+  }
+  return redacted
+}
+
 /**
  * Upload firmware via OTA (espota.py)
- * @param {Object} options - Upload options
- * @param {string} options.espIp - ESP32 IP address (usually 192.168.240.1)
- * @param {string} options.firmwareFile - Firmware file name (e.g., 'ScribitESP.ino.bin')
- * @param {string} [options.hostIp='0.0.0.0'] - Host IP address
- * @param {number} [options.espPort=3232] - ESP32 OTA port
- * @param {number} [options.hostPort] - Host port (random if not specified)
- * @param {string} [options.password=''] - OTA password
- * @param {boolean} [options.companion=false] - Use -c flag for companion chip (SAMD21)
- * @param {boolean} [options.spiffs=false] - Use -s flag for SPIFFS/partitions
- * @param {Function} onProgress - Progress callback (receives stdout/stderr)
- * @returns {Promise<{success: boolean, output: string, error?: string}>}
  */
 async function uploadFirmware(options, onProgress) {
   return new Promise((resolve, reject) => {
-    const pythonPath = getPythonPath()
-    const firmwarePath = getFirmwarePath()
-    const espotaPath = path.join(pythonPath, 'espota.py')
-    const firmwareFilePath = path.join(firmwarePath, options.firmwareFile)
-    const python = getPythonCommand()
+    if (!options || typeof options.firmwareFile !== 'string' || !ALLOWED_FIRMWARE_FILES.has(options.firmwareFile)) {
+      return resolve({ success: false, output: '', error: 'Disallowed firmware filename' })
+    }
+    if (typeof options.espIp !== 'string' || !net.isIPv4(options.espIp)) {
+      return resolve({ success: false, output: '', error: 'Invalid ESP IPv4 address' })
+    }
+    const espPort = options.espPort !== undefined ? Number(options.espPort) : 3232
+    if (!isValidPort(espPort)) {
+      return resolve({ success: false, output: '', error: 'Invalid ESP OTA port' })
+    }
+    if (options.hostIp && (typeof options.hostIp !== 'string' || !net.isIPv4(options.hostIp))) {
+      return resolve({ success: false, output: '', error: 'Invalid host IPv4 address' })
+    }
+    if (options.hostPort !== undefined && !isValidPort(options.hostPort)) {
+      return resolve({ success: false, output: '', error: 'Invalid host OTA port' })
+    }
 
-    console.log('Python path:', pythonPath)
-    console.log('Firmware path:', firmwarePath)
-    console.log('Espota script:', espotaPath)
-    console.log('Firmware file:', firmwareFilePath)
+    const pythonPath = getPythonPath()
+    const firmwarePath = path.resolve(getFirmwarePath())
+    const espotaPath = path.join(pythonPath, 'espota.py')
+    const firmwareFilePath = path.resolve(firmwarePath, options.firmwareFile)
+    if (!firmwareFilePath.startsWith(firmwarePath + path.sep)) {
+      return resolve({ success: false, output: '', error: 'Invalid firmware file path' })
+    }
+    const python = getPythonCommand()
 
     // Build command arguments
     const args = [
       espotaPath,
       '-i', options.espIp,
-      '-p', (options.espPort || 3232).toString(),
+      '-p', espPort.toString(),
       '-f', firmwareFilePath
     ]
 
@@ -81,10 +110,10 @@ async function uploadFirmware(options, onProgress) {
       args.push('-I', options.hostIp)
     }
     if (options.hostPort) {
-      args.push('-P', options.hostPort.toString())
+      args.push('-P', Number(options.hostPort).toString())
     }
     if (options.password) {
-      args.push('-a', options.password)
+      args.push('-a', String(options.password))
     }
     if (options.companion) {
       args.push('-c')
@@ -93,31 +122,46 @@ async function uploadFirmware(options, onProgress) {
       args.push('-s')
     }
 
-    console.log('Executing:', python, args.join(' '))
-    const process = spawn(python, args)
+    console.log('Executing:', python, redactArgsForLog(args).join(' '))
+    const child = spawn(python, args)
     let output = ''
     let errorOutput = ''
+    let timedOut = false
 
-    process.stdout.on('data', (data) => {
+    const timer = setTimeout(() => {
+      timedOut = true
+      child.kill()
+    }, OTA_TIMEOUT_MS)
+
+    child.stdout.on('data', (data) => {
       const text = data.toString()
-      output += text
+      if (output.length < MAX_OUTPUT_BYTES) {
+        output += text.slice(0, MAX_OUTPUT_BYTES - output.length)
+      }
       if (onProgress) {
         onProgress({ type: 'stdout', data: text })
       }
     })
 
-    process.stderr.on('data', (data) => {
+    child.stderr.on('data', (data) => {
       const text = data.toString()
-      errorOutput += text
+      if (errorOutput.length < MAX_OUTPUT_BYTES) {
+        errorOutput += text.slice(0, MAX_OUTPUT_BYTES - errorOutput.length)
+      }
       if (onProgress) {
         onProgress({ type: 'stderr', data: text })
       }
     })
 
-    process.on('close', (code) => {
-      console.log('Process exited with code:', code)
-      console.log('Output:', output)
-      console.log('Error output:', errorOutput)
+    child.on('close', (code) => {
+      clearTimeout(timer)
+      if (timedOut) {
+        return resolve({
+          success: false,
+          output,
+          error: 'Firmware upload timed out'
+        })
+      }
       if (code === 0) {
         resolve({ success: true, output })
       } else {
@@ -129,25 +173,19 @@ async function uploadFirmware(options, onProgress) {
       }
     })
 
-    process.on('error', (err) => {
-      console.error('Failed to start process:', err)
+    child.on('error', (err) => {
+      clearTimeout(timer)
       reject(new Error(`Failed to start Python: ${err.message}`))
     })
   })
 }
 
 /**
- * Upload all firmware files (ESP32, partitions, SAMD21)
- * Based on FIRMWARE.md instructions
- * @param {Object} options - Upload options
- * @param {string} options.espIp - ESP32 IP address (usually 192.168.240.1 when in MBC-WB mode)
- * @param {string} [options.hostIp='0.0.0.0'] - Host IP address
- * @param {string} [options.password=''] - OTA password
- * @param {Function} onProgress - Progress callback
- * @returns {Promise<{success: boolean, results: Array, error?: string}>}
+ * Upload all firmware files (ESP32 and SAMD21)
  */
 async function uploadAllFirmware(options, onProgress) {
   const results = []
+  const espPort = options.espPort || 3232
 
   // 1. Upload ESP32 firmware (no special flags)
   if (onProgress) {
@@ -157,7 +195,7 @@ async function uploadAllFirmware(options, onProgress) {
   const esp32Result = await uploadFirmware({
     espIp: options.espIp,
     firmwareFile: 'ScribitESP.ino.bin',
-    espPort: 3232,
+    espPort,
     hostIp: options.hostIp,
     password: options.password
   }, onProgress)
@@ -179,7 +217,7 @@ async function uploadAllFirmware(options, onProgress) {
   const samdResult = await uploadFirmware({
     espIp: options.espIp,
     firmwareFile: 'MK4duo.ino.bin',
-    espPort: 3232,
+    espPort,
     companion: true,  // -c flag
     hostIp: options.hostIp,
     password: options.password

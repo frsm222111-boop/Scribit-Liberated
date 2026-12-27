@@ -2,6 +2,9 @@ const { spawn } = require('child_process')
 const path = require('path')
 const { app } = require('electron')
 
+const MAX_OUTPUT_BYTES = 1024 * 1024 // 1 MB
+const CONVERT_TIMEOUT_MS = 60 * 1000 // 60 seconds
+
 /**
  * Get path to bundled Python scripts
  */
@@ -32,71 +35,107 @@ function getPythonRuntimePath() {
   return path.join(__dirname, '../../resources/python/runtime')
 }
 
+function validateFiniteInRange(val, min, max, label) {
+  const num = Number(val)
+  if (!Number.isFinite(num) || num < min || num > max) {
+    throw new Error(`Invalid ${label}: must be between ${min} and ${max}`)
+  }
+  return num
+}
+
 /**
  * Run SVG to G-code converter
- * @param {Object} options - Conversion options
- * @param {string} options.inputSvg - Path to input SVG file
- * @param {string} options.outputGcode - Path to output G-code file
- * @param {number} options.anchorDistance - Distance between anchors (mm)
- * @param {number} options.leftLength - Left string starting length (mm)
- * @param {number} options.rightLength - Right string starting length (mm)
- * @param {number} [options.scale] - Optional scale factor
- * @param {number} [options.offsetX] - Optional X offset (mm)
- * @param {number} [options.offsetY] - Optional Y offset (mm)
- * @param {boolean} [options.noOptimize] - Disable path optimization
- * @param {Function} onProgress - Progress callback (receives stdout/stderr)
- * @returns {Promise<{success: boolean, output: string, error?: string}>}
  */
 async function convertSvgToGcode(options, onProgress) {
   return new Promise((resolve, reject) => {
+    let anchorDistance, leftLength, rightLength
+    let scale, offsetX, offsetY
+    try {
+      if (!options || typeof options.inputSvg !== 'string' || typeof options.outputGcode !== 'string') {
+        throw new Error('Missing inputSvg or outputGcode path')
+      }
+      anchorDistance = validateFiniteInRange(options.anchorDistance, 50, 20000, 'anchorDistance')
+      leftLength = validateFiniteInRange(options.leftLength, 50, 20000, 'leftLength')
+      rightLength = validateFiniteInRange(options.rightLength, 50, 20000, 'rightLength')
+      if (options.scale !== undefined && options.scale !== null && options.scale !== '') {
+        scale = validateFiniteInRange(options.scale, 0.01, 100, 'scale')
+      }
+      if (options.offsetX !== undefined && options.offsetX !== null && options.offsetX !== '') {
+        offsetX = validateFiniteInRange(options.offsetX, -10000, 10000, 'offsetX')
+      }
+      if (options.offsetY !== undefined && options.offsetY !== null && options.offsetY !== '') {
+        offsetY = validateFiniteInRange(options.offsetY, -10000, 10000, 'offsetY')
+      }
+    } catch (err) {
+      return resolve({ success: false, output: '', error: err.message })
+    }
+
     const scriptsPath = getScriptsPath()
     const scriptPath = path.join(scriptsPath, 'scribit_svg_to_gcode.py')
     const python = getPythonCommand()
 
-    // Build command arguments
+    // Build command arguments; place '--' before positional inputSvg to block flag injection
     const args = [
       scriptPath,
-      options.inputSvg,
-      '-a', options.anchorDistance.toString(),
-      '-l', options.leftLength.toString(),
-      '-r', options.rightLength.toString(),
+      '-a', anchorDistance.toString(),
+      '-l', leftLength.toString(),
+      '-r', rightLength.toString(),
       '-o', options.outputGcode
     ]
 
-    if (options.scale) {
-      args.push('-s', options.scale.toString())
+    if (scale !== undefined) {
+      args.push('-s', scale.toString())
     }
-    if (options.offsetX !== undefined) {
-      args.push('--offset-x', options.offsetX.toString())
+    if (offsetX !== undefined) {
+      args.push('--offset-x', offsetX.toString())
     }
-    if (options.offsetY !== undefined) {
-      args.push('--offset-y', options.offsetY.toString())
+    if (offsetY !== undefined) {
+      args.push('--offset-y', offsetY.toString())
     }
     if (options.noOptimize) {
       args.push('--no-optimize')
     }
+    args.push('--', options.inputSvg)
 
-    const process = spawn(python, args)
+    const child = spawn(python, args)
     let output = ''
     let errorOutput = ''
+    let timedOut = false
 
-    process.stdout.on('data', (data) => {
+    const timer = setTimeout(() => {
+      timedOut = true
+      child.kill()
+    }, CONVERT_TIMEOUT_MS)
+
+    child.stdout.on('data', (data) => {
       const text = data.toString()
-      output += text
+      if (output.length < MAX_OUTPUT_BYTES) {
+        output += text.slice(0, MAX_OUTPUT_BYTES - output.length)
+      }
       if (onProgress) {
         onProgress({ type: 'stdout', data: text })
       }
     })
 
-    process.stderr.on('data', (data) => {
+    child.stderr.on('data', (data) => {
       const text = data.toString()
-      errorOutput += text
+      if (errorOutput.length < MAX_OUTPUT_BYTES) {
+        errorOutput += text.slice(0, MAX_OUTPUT_BYTES - errorOutput.length)
+      }
       if (onProgress) {
         onProgress({ type: 'stderr', data: text })
       }
     })
 
-    process.on('close', (code) => {
+    child.on('close', (code) => {
+      clearTimeout(timer)
+      if (timedOut) {
+        return resolve({
+          success: false,
+          output,
+          error: 'SVG conversion timed out'
+        })
+      }
       if (code === 0) {
         resolve({ success: true, output })
       } else {
@@ -108,7 +147,8 @@ async function convertSvgToGcode(options, onProgress) {
       }
     })
 
-    process.on('error', (err) => {
+    child.on('error', (err) => {
+      clearTimeout(timer)
       reject(new Error(`Failed to start Python: ${err.message}`))
     })
   })

@@ -1,32 +1,35 @@
 // Simple state management for app setup status
 const STORAGE_KEY = 'scribit-app-state'
 
+function readState() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function writeState(next) {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(next))
+}
+
 export function isSetupComplete() {
-  const state = localStorage.getItem(STORAGE_KEY)
-  return state ? JSON.parse(state).setupComplete : false
+  return Boolean(readState().setupComplete)
 }
 
 export function getDeviceId() {
-  const state = localStorage.getItem(STORAGE_KEY)
-  return state ? JSON.parse(state).deviceId : null
+  return readState().deviceId || null
 }
 
 export function setDeviceId(deviceId) {
-  const state = localStorage.getItem(STORAGE_KEY)
-  const currentState = state ? JSON.parse(state) : {}
-  localStorage.setItem(STORAGE_KEY, JSON.stringify({
-    ...currentState,
-    deviceId
-  }))
+  writeState({ ...readState(), deviceId })
 }
 
 export function markSetupComplete() {
-  const state = localStorage.getItem(STORAGE_KEY)
-  const currentState = state ? JSON.parse(state) : {}
-  localStorage.setItem(STORAGE_KEY, JSON.stringify({
-    ...currentState,
-    setupComplete: true
-  }))
+  writeState({ ...readState(), setupComplete: true })
 }
 
 export function resetSetup() {
@@ -34,48 +37,23 @@ export function resetSetup() {
 }
 
 export function getFirmwareVersion() {
-  const state = localStorage.getItem(STORAGE_KEY)
-  return state ? JSON.parse(state).firmwareVersion : null
+  return readState().firmwareVersion || null
 }
 
 export function setFirmwareVersion(version) {
-  const state = localStorage.getItem(STORAGE_KEY)
-  const currentState = state ? JSON.parse(state) : {}
-  localStorage.setItem(STORAGE_KEY, JSON.stringify({
-    ...currentState,
-    firmwareVersion: version
-  }))
+  writeState({ ...readState(), firmwareVersion: version })
 }
 
 export function getSvgOptions() {
-  const state = localStorage.getItem(STORAGE_KEY)
-  if (state) {
-    const parsed = JSON.parse(state)
-    return parsed.svgOptions || null
-  }
-  return null
+  return readState().svgOptions || null
 }
 
 export function setSvgOptions(options) {
-  const state = localStorage.getItem(STORAGE_KEY)
-  const currentState = state ? JSON.parse(state) : {}
-  localStorage.setItem(STORAGE_KEY, JSON.stringify({
-    ...currentState,
-    svgOptions: options
-  }))
+  writeState({ ...readState(), svgOptions: options })
 }
 
 export function getDeviceSettings() {
-  const state = localStorage.getItem(STORAGE_KEY)
-  if (state) {
-    const parsed = JSON.parse(state)
-    return parsed.deviceSettings || {
-      ipAddress: '192.168.240.1',
-      otaPort: 3232,
-      apiPort: 8888
-    }
-  }
-  return {
+  return readState().deviceSettings || {
     ipAddress: '192.168.240.1',
     otaPort: 3232,
     apiPort: 8888
@@ -83,53 +61,36 @@ export function getDeviceSettings() {
 }
 
 export function setDeviceSettings(settings) {
-  const state = localStorage.getItem(STORAGE_KEY)
-  const currentState = state ? JSON.parse(state) : {}
-  localStorage.setItem(STORAGE_KEY, JSON.stringify({
-    ...currentState,
-    deviceSettings: settings
-  }))
+  writeState({ ...readState(), deviceSettings: settings })
 }
 
 export function getDonationDialogState() {
-  const state = localStorage.getItem(STORAGE_KEY)
-  if (state) {
-    const parsed = JSON.parse(state)
-    return parsed.donationDialog || {
-      showCount: 0,
-      dontShowAgain: false
-    }
-  }
-  return {
+  return readState().donationDialog || {
     showCount: 0,
     dontShowAgain: false
   }
 }
 
 export function incrementDonationShowCount() {
-  const state = localStorage.getItem(STORAGE_KEY)
-  const currentState = state ? JSON.parse(state) : {}
+  const currentState = readState()
   const donationDialog = currentState.donationDialog || { showCount: 0, dontShowAgain: false }
-
-  localStorage.setItem(STORAGE_KEY, JSON.stringify({
+  writeState({
     ...currentState,
     donationDialog: {
       ...donationDialog,
       showCount: donationDialog.showCount + 1
     }
-  }))
+  })
 }
 
 export function setDonationDontShowAgain() {
-  const state = localStorage.getItem(STORAGE_KEY)
-  const currentState = state ? JSON.parse(state) : {}
+  const currentState = readState()
   const donationDialog = currentState.donationDialog || { showCount: 0, dontShowAgain: false }
-
-  localStorage.setItem(STORAGE_KEY, JSON.stringify({
+  writeState({
     ...currentState,
     donationDialog: {
       ...donationDialog,
       dontShowAgain: true
     }
-  }))
+  })
 }

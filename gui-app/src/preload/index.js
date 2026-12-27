@@ -7,7 +7,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   uploadFirmware: (firmware) => ipcRenderer.invoke('upload-firmware', firmware),
   uploadSingleFirmware: (options) => ipcRenderer.invoke('upload-single-firmware', options),
   onFirmwareProgress: (callback) => {
-    ipcRenderer.on('firmware-upload-progress', (event, progress) => callback(progress))
+    const listener = (event, progress) => callback(progress)
+    ipcRenderer.on('firmware-upload-progress', listener)
+    return () => ipcRenderer.removeListener('firmware-upload-progress', listener)
   },
 
   // G-code operations
@@ -21,7 +23,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // SVG to G-code conversion
   convertSvg: (svgPath) => ipcRenderer.invoke('convert-svg', svgPath),
   onSvgProgress: (callback) => {
-    ipcRenderer.on('svg-convert-progress', (event, progress) => callback(progress))
+    const listener = (event, progress) => callback(progress)
+    ipcRenderer.on('svg-convert-progress', listener)
+    return () => ipcRenderer.removeListener('svg-convert-progress', listener)
   },
 
   // File operations
