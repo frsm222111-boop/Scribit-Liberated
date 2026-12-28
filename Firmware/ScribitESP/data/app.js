@@ -998,6 +998,7 @@ function svgToGcode(svgText, anchorDist, leftLen, rightLen, opts) {
     'G1 Z160 ; overshoot to seat pen 1',
     'G91 ; relative mode',
     'G1 Z-70 ; settle pen 1 up (now at Z90)',
+    'G1 F600',
     'G1 F' + SETTINGS.feed,
   ];
 
@@ -1007,7 +1008,12 @@ function svgToGcode(svgText, anchorDist, leftLen, rightLen, opts) {
   var penZRel = 0;
   var penClear = 12; // travel-clearance retract; must stay < 72 (the carousel-index step)
   var currentPen = 1;
-  function goZ(target) { var d = target - penZRel; if (d) gcode.push('G1 Z' + d); penZRel = target; }
+  var zFeed = 600, drawFeed = SETTINGS.feed, curFeed = drawFeed;
+  function goZ(target) {
+    var d = target - penZRel;
+    if (d) { gcode.push('G1 Z' + d + ' F' + zFeed); curFeed = zFeed; }
+    penZRel = target;
+  }
 
   // Collect all points with pen info for bounding. opts.colorMap overrides a
   // color's pen assignment (the Upload tab's color->slot mapper); opts.penOverride
@@ -1071,11 +1077,12 @@ function svgToGcode(svgText, anchorDist, leftLen, rightLen, opts) {
       var penDist = penNum - currentPen;
 
       if (currentPen === 4 && penNum === 1) {
-        gcode.push('G1 Z' + (72 * pdir), 'G1 Z' + (72 * pdir), 'G1 Z' + (60 * pdir), 'G1 Z' + (-60 * pdir));
+        gcode.push('G1 Z' + (72 * pdir) + ' F' + zFeed, 'G1 Z' + (72 * pdir) + ' F' + zFeed, 'G1 Z' + (60 * pdir) + ' F' + zFeed, 'G1 Z' + (-60 * pdir) + ' F' + zFeed);
       } else {
-        for (var p = 0; p < Math.abs(penDist); p++) gcode.push('G1 Z' + (72 * pdir));
-        gcode.push('G1 Z' + (60 * pdir), 'G1 Z' + (-60 * pdir));
+        for (var p = 0; p < Math.abs(penDist); p++) gcode.push('G1 Z' + (72 * pdir) + ' F' + zFeed);
+        gcode.push('G1 Z' + (60 * pdir) + ' F' + zFeed, 'G1 Z' + (-60 * pdir) + ' F' + zFeed);
       }
+      curFeed = zFeed;
 
       currentPen = penNum;
       penZRel = 0;
@@ -1098,13 +1105,15 @@ function svgToGcode(svgText, anchorDist, leftLen, rightLen, opts) {
       // single long move bows into an arc. Pen-up travel moves stay single.
       var cur = calcPosition(anchorDist, currentL, currentR);
       var segLen = Math.hypot(targetX - cur.x, targetY - cur.y);
-      var nSeg = penDown ? Math.max(1, Math.ceil(segLen / seg)) : 1;
+      var nSeg = penDown ? Math.max(1, Math.ceil(segLen / seg)) : Math.max(1, Math.ceil(segLen / 150));
       for (var s = 1; s <= nSeg; s++) {
         var t = s / nSeg;
         var ix = cur.x + (targetX - cur.x) * t;
         var iy = cur.y + (targetY - cur.y) * t;
         var sl = calcStringLengths(anchorDist, ix, iy);
-        gcode.push('G1 X' + (sl[0] - currentL).toFixed(3) + ' Y' + (-(sl[1] - currentR)).toFixed(3));
+        var fSuffix = (curFeed !== drawFeed) ? (' F' + drawFeed) : '';
+        curFeed = drawFeed;
+        gcode.push('G1 X' + (sl[0] - currentL).toFixed(3) + ' Y' + (-(sl[1] - currentR)).toFixed(3) + fSuffix);
         currentL = sl[0];
         currentR = sl[1];
       }
@@ -1114,9 +1123,18 @@ function svgToGcode(svgText, anchorDist, leftLen, rightLen, opts) {
   // Return to start
   goZ(penClear); // lift clear of the wall before the return travel
 
-  var finalDeltaL = leftLen - currentL;
-  var finalDeltaR = rightLen - currentR;
-  gcode.push('G1 X' + finalDeltaL.toFixed(3) + ' Y' + (-finalDeltaR).toFixed(3));
+  var curEnd = calcPosition(anchorDist, currentL, currentR);
+  var homeXY = calcPosition(anchorDist, leftLen, rightLen);
+  var retDist = Math.hypot(homeXY.x - curEnd.x, homeXY.y - curEnd.y);
+  var retSegs = Math.max(1, Math.ceil(retDist / 150));
+  for (var rs = 1; rs <= retSegs; rs++) {
+    var rt = rs / retSegs;
+    var rsl = (rs === retSegs) ? [leftLen, rightLen] : calcStringLengths(anchorDist, curEnd.x + (homeXY.x - curEnd.x) * rt, curEnd.y + (homeXY.y - curEnd.y) * rt);
+    var rfSuffix = (curFeed !== drawFeed) ? (' F' + drawFeed) : '';
+    curFeed = drawFeed;
+    gcode.push('G1 X' + (rsl[0] - currentL).toFixed(3) + ' Y' + (-(rsl[1] - currentR)).toFixed(3) + rfSuffix);
+    currentL = rsl[0]; currentR = rsl[1];
+  }
   gcode.push('M18 ; Disable steppers');
 
   return gcode.join('\n');
