@@ -982,7 +982,9 @@ function svgToGcode(svgText, anchorDist, leftLen, rightLen, opts) {
   var offY = opts.offsetY || 0;
   var dscale = opts.scale || 1;      // place-on-wall: resize the drawing about its own centre
   var pdir = opts.penDir || 1;       // pen-carousel rotation direction (configurable for the wrong-way bug)
-  var pd = SETTINGS.penDepth, seg = opts.segment || SETTINGS.segment;   // pen depth + max segment (opts.segment lets fills use coarser segments to shrink g-code)
+  var pd = SETTINGS.penDepth;
+  var seg = opts.segment || ((typeof effectiveBoardSegment === 'function') ? effectiveBoardSegment() : SETTINGS.segment);
+  var drawFeed = opts.feed || ((typeof effectiveBoardFeed === 'function') ? effectiveBoardFeed() : SETTINGS.feed);
 
   var parkL = leftLen, parkR = rightLen;
   var runL = (typeof MACHINE_POS !== 'undefined' && MACHINE_POS && isFinite(MACHINE_POS.L) && isFinite(MACHINE_POS.R)) ? MACHINE_POS.L : leftLen;
@@ -1000,7 +1002,7 @@ function svgToGcode(svgText, anchorDist, leftLen, rightLen, opts) {
     'G1 Z160 ; overshoot to seat pen 1',
     'G91 ; relative mode',
     'G1 Z-70 ; settle pen 1 up (now at Z90)',
-    'G1 F' + SETTINGS.feed,
+    'G1 F' + drawFeed,
   ];
 
   var currentL = runL, currentR = runR;
@@ -1604,7 +1606,17 @@ var calibMethodName = 'position';
 var calibUnit = 'mm';
 var calibBoardX = document.getElementById('calib-board-x');
 var calibBoardY = document.getElementById('calib-board-y');
-var calibMM = { anchor: 2515, left: 1585, right: 1585, canvasW: 0, canvasH: 0, boardCenterX: 0, boardCenterY: 0 };
+var calibSeg = document.getElementById('calib-seg'), calibFeed = document.getElementById('calib-feed'), calibSpeedHint = document.getElementById('calib-speed-hint');
+var calibMM = { anchor: 2515, left: 1585, right: 1585, canvasW: 0, canvasH: 0, boardCenterX: 0, boardCenterY: 0, segment: 0, feed: 0 };
+function suggestedSegmentMM(anchor, boardY) {
+  if (!anchor || anchor <= 0) return SETTINGS.segment || 1.5;
+  var drop = (boardY && boardY > 0) ? boardY : anchor * 0.5;
+  var rMin = Math.max(400, Math.min(anchor * 0.55, drop * 1.1));
+  return Math.min(15.0, Math.max(3.0, Math.round(Math.sqrt(8 * rMin * 0.01) * 2) / 2));
+}
+function suggestedFeedMM() { return (SETTINGS && SETTINGS.feed !== SETTINGS_DEFAULT.feed) ? SETTINGS.feed : 1000; }
+function effectiveBoardSegment() { if (calibMM && calibMM.segment > 0) return calibMM.segment; if (calibMM && calibMM.anchor > 0) { var bc = boardCenterMM(calibMM.anchor, calibMM.left, calibMM.right); return suggestedSegmentMM(calibMM.anchor, bc.y); } return SETTINGS.segment || 1.5; }
+function effectiveBoardFeed() { return (calibMM && calibMM.feed > 0) ? calibMM.feed : suggestedFeedMM(); }
 
 // ---- Machine position tracking -------------------------------------------------------------
 // The robot has NO position memory and NO XY home — it only knows where it is by accumulating
@@ -1692,7 +1704,10 @@ function calibInputs() {
   var byRaw = calibBoardY ? parseFloat(calibBoardY.value) : NaN;
   var boardCenterX = (isNaN(bxRaw) || bxRaw <= 0) ? 0 : bxRaw * f;
   var boardCenterY = (isNaN(byRaw) || byRaw <= 0) ? 0 : byRaw * f;
-  return { ok: true, msg: warn, anchor: anchor, x: x, y: y, L: L, R: R, canvasW: canvasW, canvasH: canvasH, boardCenterX: boardCenterX, boardCenterY: boardCenterY };
+  var segRaw = calibSeg ? parseFloat(calibSeg.value) : NaN, feedRaw = calibFeed ? parseFloat(calibFeed.value) : NaN;
+  var segment = (isNaN(segRaw) || segRaw <= 0) ? 0 : Math.min(50, Math.max(0.5, segRaw));
+  var feed = (isNaN(feedRaw) || feedRaw <= 0) ? 0 : Math.min(4000, Math.max(100, Math.round(feedRaw)));
+  return { ok: true, msg: warn, anchor: anchor, x: x, y: y, L: L, R: R, canvasW: canvasW, canvasH: canvasH, boardCenterX: boardCenterX, boardCenterY: boardCenterY, segment: segment, feed: feed };
 }
 
 function drawCalibDiagram(anchor, x, y) {
@@ -1746,7 +1761,11 @@ function calibRecompute() {
     calibMsg.className = 'calib-msg' + (r.msg ? ' warn' : ' hidden');
     return null;
   }
-  calibMM = { anchor: r.anchor, left: r.L, right: r.R, canvasW: r.canvasW, canvasH: r.canvasH, boardCenterX: r.boardCenterX, boardCenterY: r.boardCenterY };
+  calibMM = { anchor: r.anchor, left: r.L, right: r.R, canvasW: r.canvasW, canvasH: r.canvasH, boardCenterX: r.boardCenterX, boardCenterY: r.boardCenterY, segment: r.segment, feed: r.feed };
+  var sugSeg = suggestedSegmentMM(r.anchor, r.boardCenterY || r.y), sugFeed = suggestedFeedMM();
+  if (calibSeg) calibSeg.placeholder = 'Auto: ' + sugSeg.toFixed(1) + ' mm';
+  if (calibFeed) calibFeed.placeholder = 'Auto: ' + sugFeed + ' mm/min';
+  if (calibSpeedHint) calibSpeedHint.textContent = 'Auto for this wall: ' + sugSeg.toFixed(1) + ' mm segments (<0.01 mm bow) · ' + sugFeed + ' mm/min.';
   if (uploadSvgText) { renderPlaceMap(); rebuildUploadGcode(); }   // keep the place-on-wall map in sync with new calibration
   var f = calibFactor(), u = calibUnit, dp = (u === 'in') ? 2 : 1, dp0 = (u === 'in') ? 1 : 0;
   calibLeft.value = (r.L / f).toFixed(dp);
@@ -1882,7 +1901,7 @@ if (calibUnitBar) calibUnitBar.addEventListener('click', function (e) {
   if (!b || b.dataset.unit === calibUnit) return;
   var oldToNew = (b.dataset.unit === 'in') ? (1 / 25.4) : 25.4;   // mm->in or in->mm
   var dp = b.dataset.unit === 'in' ? 2 : 1;
-  [calibAnchor, calibXoff, calibDrop, calibLeft, calibRight, calibCanvasW, calibCanvasH, calibBoardX, calibBoardY].forEach(function (inp) {
+  [calibAnchor, calibXoff, calibDrop, calibLeft, calibRight, calibCanvasW, calibCanvasH, calibBoardX, calibBoardY, calibSeg, calibFeed].forEach(function (inp) {
     if (inp && inp.value !== '' && !isNaN(parseFloat(inp.value))) inp.value = (parseFloat(inp.value) * oldToNew).toFixed(dp);
   });
   calibUnit = b.dataset.unit;
@@ -1911,7 +1930,7 @@ calibSaveBtn.addEventListener('click', function () {
   var name = (calibWallName.value || '').trim();
   if (!name) { showToast('Enter a wall name to save', 'error'); return; }
   var w = loadWalls();
-  w[name] = { anchor: r.anchor, left: +r.L.toFixed(1), right: +r.R.toFixed(1), canvasW: r.canvasW, canvasH: r.canvasH, boardCenterX: r.boardCenterX, boardCenterY: r.boardCenterY };
+  w[name] = { anchor: r.anchor, left: +r.L.toFixed(1), right: +r.R.toFixed(1), canvasW: r.canvasW, canvasH: r.canvasH, boardCenterX: r.boardCenterX, boardCenterY: r.boardCenterY, segment: r.segment, feed: r.feed };
   localStorage.setItem('scribit_walls', JSON.stringify(w));
   refreshWalls();
   calibWallSelect.value = name;
@@ -1935,6 +1954,8 @@ calibWallLoad.addEventListener('click', function () {
   calibCanvasH.value = w.canvasH ? (w.canvasH / f).toFixed(dp) : '';
   if (calibBoardX) calibBoardX.value = w.boardCenterX ? (w.boardCenterX / f).toFixed(dp) : '';
   if (calibBoardY) calibBoardY.value = w.boardCenterY ? (w.boardCenterY / f).toFixed(dp) : '';
+  if (calibSeg) calibSeg.value = w.segment ? String(w.segment) : '';
+  if (calibFeed) calibFeed.value = w.feed ? String(w.feed) : '';
   calibWallName.value = name;
   calibRecompute();
   showToast('Loaded "' + name + '"', 'success');
@@ -1954,7 +1975,7 @@ calibWallDelete.addEventListener('click', function () {
 calibApplyBtn.addEventListener('click', function () {
   var r = calibRecompute();
   if (!r) { showToast('Fix the calibration values first', 'error'); return; }
-  localStorage.setItem('scribit_last_calib', JSON.stringify({ anchor: r.anchor, left: +r.L.toFixed(1), right: +r.R.toFixed(1), canvasW: r.canvasW, canvasH: r.canvasH, boardCenterX: r.boardCenterX, boardCenterY: r.boardCenterY }));
+  localStorage.setItem('scribit_last_calib', JSON.stringify({ anchor: r.anchor, left: +r.L.toFixed(1), right: +r.R.toFixed(1), canvasW: r.canvasW, canvasH: r.canvasH, boardCenterX: r.boardCenterX, boardCenterY: r.boardCenterY, segment: r.segment, feed: r.feed }));
   setMachinePos(r.L, r.R);   // applying calibration declares the robot is AT this position now
   showToast('Calibration applied: anchor ' + r.anchor.toFixed(0) + ', L ' + r.L.toFixed(0) + ', R ' + r.R.toFixed(0), 'success');
 });
@@ -1971,6 +1992,8 @@ calibApplyBtn.addEventListener('click', function () {
       if (last.canvasH) calibCanvasH.value = last.canvasH;
       if (calibBoardX && last.boardCenterX) calibBoardX.value = last.boardCenterX;
       if (calibBoardY && last.boardCenterY) calibBoardY.value = last.boardCenterY;
+      if (calibSeg) calibSeg.value = last.segment ? String(last.segment) : '';
+      if (calibFeed) calibFeed.value = last.feed ? String(last.feed) : '';
       setCalibMethod('strings');
       return;
     }
@@ -3579,5 +3602,15 @@ function buildDiagnosticReport(userText) {
     var wn = (calibWallName && calibWallName.value.trim()) || (calibWallSelect && calibWallSelect.value.trim()) || '';
     if (wn) { var w = loadWalls(); w[wn] = payload; localStorage.setItem('scribit_walls', JSON.stringify(w)); refreshWalls(); if (calibWallSelect) calibWallSelect.value = wn; showToast('Saved new Idle / Park to "' + wn + '"', 'success'); }
     else showToast('Updated Idle / Park home to current position', 'success');
+  });
+})();
+
+(function () {
+  var b = document.getElementById('calib-use-suggested');
+  if (b) b.addEventListener('click', function () {
+    if (calibSeg) calibSeg.value = '';
+    if (calibFeed) calibFeed.value = '';
+    calibRecompute();
+    showToast('Using wall Auto suggestion (' + effectiveBoardSegment().toFixed(1) + ' mm · ' + effectiveBoardFeed() + ' mm/min)', 'success');
   });
 })();

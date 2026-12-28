@@ -608,6 +608,18 @@
           <label>Board center drop below anchors</label>
           <input type="number" id="calib-board-y" placeholder="blank = draw at robot home" min="0">
         </div>
+        <div class="input-row">
+          <label>Segment length (mm)</label>
+          <input type="number" id="calib-seg" placeholder="Auto" min="0.5" max="50" step="0.5">
+        </div>
+        <div class="input-row">
+          <label>Draw speed / feed (mm/min)</label>
+          <input type="number" id="calib-feed" placeholder="Auto: 1000" min="100" max="4000" step="50">
+        </div>
+        <div class="input-row">
+          <span class="hint" id="calib-speed-hint">Auto suggestion updates with your wall size. Leave blank for Auto, or enter an override.</span>
+          <button type="button" class="btn secondary" id="calib-use-suggested" style="padding:4px 10px;font-size:0.8rem;">Use Auto</button>
+        </div>
         <span class="hint">Set Board center to decouple your drawing area from the robot's idle/park corner: drawings automatically travel pen-up to the whiteboard, draw there, and return to your idle/park corner when done.</span>
       </div>
 
