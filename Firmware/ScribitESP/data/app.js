@@ -257,7 +257,7 @@ function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 // and stalls on anything but the smallest files). The firmware keeps the device
 // in PRINTING for the duration and replies {"status":"full"} when its line buffer
 // is full, so we apply backpressure (retry) and never overflow it.
-var streamActive = false, streamCancel = false, streamPaused = false, streamPct = 0;
+var streamActive = false, streamCancel = false, streamPaused = false, streamPct = 0, streamLineIdx = -1, streamSendingIdx = -1, streamPhase = '';
 
 // Screen wake-lock: a phone/laptop screen sleeping mid-draw stalls the line feed.
 // Hold a wake-lock for the duration of a drawing so the controlling device stays awake.
@@ -308,20 +308,31 @@ function gcodeLeavesCanvas(lines) {
 // can fill it in as we plot. Same string-length simulation as the canvas/anchor guard.
 // Returns null if uncalibrated (we just skip the preview then).
 function previewFromLines(lines) {
-  var A = calibMM.anchor, L = calibMM.left, R = calibMM.right;
+  var A = calibMM.anchor;
+  var cur = (typeof jogCurrent === 'function' && jogCurrent()) || { L: calibMM.left, R: calibMM.right };
+  var L = cur.L, R = cur.R;
   if (!A || !L || !R) return null;
   var p0 = calcPosition(A, L, R);
-  var pts = [[p0.x, p0.y]];
+  var pts = [[p0.x, p0.y, -1, false]];
   var minX = p0.x, maxX = p0.x, minY = p0.y, maxY = p0.y;
+  var relMode = false, firstZ = false, penZ = 0, penDown = false;
   for (var i = 0; i < lines.length; i++) {
     var m = lines[i];
+    if (m.indexOf('G90') === 0) { relMode = false; firstZ = false; penZ = 0; penDown = false; continue; }
+    if (m.indexOf('G91') === 0) { relMode = true; firstZ = true; penZ = 0; penDown = false; continue; }
     if (m.charAt(0) !== 'G') continue;
+    var zm = m.match(/Z(-?\d+(?:\.\d+)?)/);
+    if (zm && relMode) {
+      var dz = parseFloat(zm[1]);
+      if (firstZ && Math.abs(dz + 70) < 0.5) { firstZ = false; penZ = 0; penDown = false; }
+      else { firstZ = false; if (Math.abs(Math.abs(dz) - 72) < 0.5) { penZ = 0; penDown = false; } else { penZ += dz; penDown = (penZ < -1); } }
+    }
     var xm = m.match(/X(-?\d+(?:\.\d+)?)/), ym = m.match(/Y(-?\d+(?:\.\d+)?)/);
     if (!xm && !ym) continue;
     if (xm) L += parseFloat(xm[1]);
     if (ym) R += -parseFloat(ym[1]);
     var p = calcPosition(A, L, R);
-    pts.push([p.x, p.y]);
+    pts.push([p.x, p.y, i, penDown]);
     if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
     if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y;
   }
@@ -377,29 +388,32 @@ async function samdIdle() {
   catch (e) { return false; }
 }
 // Wait for the command just sent to finish on the SAMD. Returns false on timeout.
-async function waitSamdDone(toMs) {
+async function waitSamdDone(toMs, minWaitMs) {
   var t0 = Date.now(), saw = false, clear = 0;
+  var minWait = minWaitMs || 600;
   while (true) {
     if (streamCancel) return true;
     await sleep(120);
     if (await samdIdle()) clear++; else { saw = true; clear = 0; }
     var el = Date.now() - t0;
-    if (saw && clear >= 2) return true;             // moved (saw busy) then settled
-    if (!saw && clear >= 2 && el > 600) return true; // fast/instant command
-    if (el > toMs) return false;                     // hung
+    if (saw && clear >= 2) return true;                 // moved (saw busy) then settled
+    if (!saw && clear >= 2 && el > minWait) return true; // fast/instant command
+    if (el > toMs) return false;                         // hung
   }
 }
 function samdTimeout(line) {
-  if (line.indexOf('G77') === 0) return 90000;  // carousel homing is slow
-  if (/^G[0-3]\b/.test(line)) return 30000;     // motion
-  return 8000;                                  // instant M/G commands
+  if (line.indexOf('G77') === 0) return 90000;          // carousel homing is slow
+  if (/^M(?:18|84|400)\b/.test(line)) return 180000;    // M18/M84/M400 call stepper.synchronize() and drain buffered motion
+  if (/^G(?:90|91)\b/.test(line)) return 60000;         // G90/G91 immediately follow G77/Z-moves; never false-timeout
+  if (/^G[0-3]\b/.test(line)) return 45000;             // motion
+  return 20000;                                         // other M/G commands
 }
 
 async function _runStream(lines) {
   streamActive = true;
   streamCancel = false;
   streamPaused = false;
-  streamPct = 0;
+  streamPct = 0; streamLineIdx = -1; streamSendingIdx = -1; streamPhase = 'Starting…';
   acquireWakeLock();
   var ok = false;
   var logEntry = logDrawStart(lines);
@@ -414,6 +428,11 @@ async function _runStream(lines) {
       while (streamPaused && !streamCancel) { await sleep(200); }
       if (streamCancel) break;
       var seq = i + 1;                 // 1-based; firmware dedupes resent seqs
+      streamSendingIdx = i;
+      if (lines[i].indexOf('G77') === 0) streamPhase = 'Homing pen…';
+      else if (/^M(?:18|84|400)\b/.test(lines[i])) streamPhase = 'Finishing move…';
+      else if (/[XY]/.test(lines[i])) streamPhase = 'Moving';
+      else if (/Z/.test(lines[i])) streamPhase = 'Setting pen…';
       var tries = 0;                   // buffer-full backoff count
       var netFails = 0;                // consecutive transient request failures
       while (true) {
@@ -446,17 +465,19 @@ async function _runStream(lines) {
       if (lines[i].indexOf('G77') === 0) {
         done = false;
         for (var k = 0; k < 4 && !done && !streamCancel; k++) {
-          done = await waitSamdDone(90000);
+          done = await waitSamdDone(90000, 3500); // MK4duo keepalive is every 2s — wait >3.5s so G77 never exits early before busy:processing arrives
           if (!done) { try { await apiPost('/gcode', 'M410', true); } catch (e) {} await sleep(2000); }
         }
       } else {
-        done = await waitSamdDone(samdTimeout(lines[i]));
+        var syncMinWait = /^M(?:18|84|400)\b/.test(lines[i]) ? 3500 : 600;
+        done = await waitSamdDone(samdTimeout(lines[i]), syncMinWait);
       }
       if (!done && !streamCancel) throw new Error('robot stalled at line ' + (i + 1) + ': ' + lines[i]);
       if (streamCancel) break;
       var mx = lines[i].match(/X(-?\d+(?:\.\d+)?)/), my = lines[i].match(/Y(-?\d+(?:\.\d+)?)/);
       if (mx) sumX += parseFloat(mx[1]);
       if (my) sumY += parseFloat(my[1]);
+      streamLineIdx = i;
       streamPct = Math.round(100 * (i + 1) / lines.length);
       if (i % 5 === 0) showToast('Drawing… ' + streamPct + '%', '');
     }
@@ -2557,15 +2578,35 @@ if (penInvert) {
     var sc = Math.min((W - pad * 2) / w, (H - pad * 2) / h);
     var ox = (W - w * sc) / 2 - pv.minX * sc, oy = (H - h * sc) / 2 - pv.minY * sc;
     var pts = pv.pts;
-    var done = Math.max(1, Math.floor(pts.length * streamPct / 100));
+    var totalSegs = pts.length - 1;
+    var completedSegs = 0, activeSeg = -1;
+    for (var k = 1; k < pts.length; k++) {
+      var lidx = pts[k][2];
+      if (lidx <= streamLineIdx) completedSegs = k;
+      else if (lidx === streamSendingIdx && activeSeg < 0) activeSeg = k;
+    }
+    if (completedSegs === totalSegs && streamPhase === 'Finishing move…' && totalSegs > 0) {
+      activeSeg = totalSegs; completedSegs = totalSegs - 1;
+    }
     ctx.clearRect(0, 0, W, H);
-    function seg(a, b, style, lw) { ctx.strokeStyle = style; ctx.lineWidth = lw; ctx.beginPath(); ctx.moveTo(a[0] * sc + ox, a[1] * sc + oy); ctx.lineTo(b[0] * sc + ox, b[1] * sc + oy); ctx.stroke(); }
+    function seg(a, b, style, lw, dashed) {
+      ctx.save(); ctx.strokeStyle = style; ctx.lineWidth = lw;
+      if (dashed) ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.moveTo(a[0] * sc + ox, a[1] * sc + oy); ctx.lineTo(b[0] * sc + ox, b[1] * sc + oy); ctx.stroke();
+      ctx.restore();
+    }
     var i;
-    for (i = 1; i < pts.length; i++) seg(pts[i - 1], pts[i], 'rgba(112,178,230,0.16)', 1);          // faint full path
-    for (i = 1; i < done && i < pts.length; i++) seg(pts[i - 1], pts[i], '#46c6f5', 1.6);            // bright completed
-    var hd = pts[Math.min(done, pts.length - 1)];
-    ctx.fillStyle = '#9be8ff'; ctx.beginPath(); ctx.arc(hd[0] * sc + ox, hd[1] * sc + oy, 2.6, 0, Math.PI * 2); ctx.fill();
-    label.textContent = (streamPaused ? 'Paused · ' : 'Drawing · ') + streamPct + '%';
+    for (i = 1; i < pts.length; i++) seg(pts[i - 1], pts[i], 'rgba(112,178,230,0.18)', 1, !pts[i][3]);
+    for (i = 1; i <= completedSegs && i < pts.length; i++) seg(pts[i - 1], pts[i], pts[i][3] ? '#46c6f5' : '#f59e0b', pts[i][3] ? 1.8 : 1.3, !pts[i][3]);
+    if (activeSeg > 0 && activeSeg < pts.length) seg(pts[activeSeg - 1], pts[activeSeg], 'rgba(155,232,255,0.65)', 1.6, true);
+    var hdIdx = (activeSeg > 0) ? Math.max(0, activeSeg - 1) : completedSegs;
+    var hd = pts[Math.min(hdIdx, pts.length - 1)];
+    ctx.fillStyle = '#9be8ff'; ctx.beginPath(); ctx.arc(hd[0] * sc + ox, hd[1] * sc + oy, 3.0, 0, Math.PI * 2); ctx.fill();
+    var xyPct = totalSegs > 0 ? Math.round(100 * completedSegs / totalSegs) : streamPct;
+    if (streamPaused) label.textContent = 'Paused · ' + xyPct + '%';
+    else if (completedSegs === 0 && activeSeg < 0) label.textContent = streamPhase || 'Preparing…';
+    else if (streamPhase === 'Finishing move…') label.textContent = 'Finishing… ' + xyPct + '%';
+    else label.textContent = 'Drawing · ' + xyPct + '%';
   }
   setInterval(render, 250);
 })();
