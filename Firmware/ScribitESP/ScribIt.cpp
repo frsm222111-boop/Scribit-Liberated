@@ -33,6 +33,12 @@ void LEDthread(void *pvParameters)
  * 
  ******************************/
 volatile uint32_t buttonRequestedReset = 0;
+static ScribIt *g_activeScribit = nullptr;
+static void pollResetButtonTrampoline()
+{
+    if (g_activeScribit)
+        g_activeScribit->pollResetButton();
+}
 void IRAM_ATTR buttonISR()
 {
     if (buttonRequestedReset == 0)
@@ -60,6 +66,7 @@ void ScribIt::processButtonInterrupt()
 
 void ScribIt::begin()
 {
+    g_activeScribit = this;
     bool syncd = false;
     //Set microstepping pin
     setStepperStepPin();
@@ -116,29 +123,16 @@ void ScribIt::begin()
     }
 
     //Wifi config---------------------------
-    //Local mode: If no MQTT host, force AP mode for HTTP control
+    //Local mode: If no MQTT host, use NetRecovery (STA Wi-Fi with 4-layer AP/OTA/slot fallback)
     bool localMode = (strlen(SI_MQTT_HOST) == 0);
 
     if (localMode)
     {
-#ifdef SI_DEBUG_ESP
-        Serial.println("Local mode detected - starting AP mode");
-#endif
-        //Start AP mode for local HTTP control
-        char apSsid[16];
-        sprintf(apSsid, SI_AP_SSID, m_ID[3], m_ID[4], m_ID[5]);
-        WiFi.softAP(apSsid, nullptr);
-#ifdef SI_DEBUG_ESP
-        Serial.printf("AP started: %s\n", apSsid);
-        Serial.print("IP: ");
-        Serial.println(WiFi.softAPIP());
-#endif
-        //Start HTTP server for local mode control
+        net.begin(m_ID, leds, pollResetButtonTrampoline);
+        //Start HTTP server for local mode control (serves both STA and AP fallback)
         m_localServer = new WiFiServer(8888);
         m_localServer->begin();
-#ifdef SI_DEBUG_ESP
-        Serial.println("HTTP server started on port 8888");
-#endif
+        m_localServer->setNoDelay(true);
     }
     else
     {
@@ -275,6 +269,15 @@ void ScribIt::loop()
 
     if (!m_testMode)
     {
+        //Maintain STA/AP fallback watchdog, power-cycle counter clear, and timed OTA window
+        net.loop(m_state == SI_IDLE, leds);
+        if (m_localServer != nullptr && net.consumeServerRestartNeeded())
+        {
+            m_localServer->end();
+            m_localServer->begin();
+            m_localServer->setNoDelay(true);
+        }
+
         //Handle HTTP requests in local mode
         if (m_localServer != nullptr)
         {
@@ -391,6 +394,7 @@ void ScribIt::resetConfig()
     delay(3000);
 #endif
     SIMQTT.debug(TAG, "Resetting and rebooting");
+    net.clearCredentials();
     WiFi.disconnect(true, true);
     ESP.restart();
 }

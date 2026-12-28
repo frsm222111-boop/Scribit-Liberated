@@ -1,5 +1,6 @@
 #pragma once
 #include "RGBLEDs.hpp"
+#include "NetRecovery.hpp"
 #include "SISerialManager.hpp"
 #include "SIFileDownloader.hpp"
 #include "ScribitVersion.hpp"
@@ -68,6 +69,9 @@ class ScribIt
 
   //Local mode HTTP server
   WiFiServer *m_localServer;
+
+  //STA Wi-Fi + 4-layer fallback/recovery controller
+  NetRecovery net;
 
   /**
    * @brief Generates access point for receiving ssid and password to connect to a wifi network
@@ -250,6 +254,11 @@ public:
    *    + Wait to receive status message from server
    */
   void begin();
+
+  /**
+   * @brief Public wrapper so boot-time Wi-Fi connect loop can still poll physical reset button
+   */
+  void pollResetButton() { processButtonInterrupt(); }
 
   /**
    * @brief Resets scribit configuration and restarts ESP32

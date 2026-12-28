@@ -85,21 +85,19 @@ bool ScribIt::parseWifiConfigJSON(const char *buffer, char *ssid, char *pass)
     //Set-up wifi
     const char *tempSsid = root["ssid"];
     const char *tempPass = root["password"];
+    ssid[0] = 0;
+    pass[0] = 0;
     //Check parameters---------------------------
     if (tempSsid != nullptr)
     {
-        //Copy string
-        strcpy(ssid, tempSsid);
-    }
-    else
-    {
-        ssid[0] = 0;
+        //Copy string safely (ESP-C3)
+        strlcpy(ssid, tempSsid, 32);
     }
 
     if (tempPass != nullptr)
     {
-        //Copy string
-        strcpy(pass, tempPass);
+        //Copy string safely (ESP-C3)
+        strlcpy(pass, tempPass, 64);
     }
 
     return tempSsid != nullptr;
@@ -235,6 +233,42 @@ void ScribIt::configureWifi()
     }
 }
 
+static uint32_t readHttpBody(WiFiClient &client, uint32_t contentLen, char *outBuf, size_t maxBytes)
+{
+    uint32_t toRead = contentLen;
+    if (toRead > maxBytes)
+        toRead = (uint32_t)maxBytes;
+    uint32_t bytesRead = 0;
+    uint32_t lastRx = millis();
+    while (bytesRead < toRead && (millis() - lastRx) < 150)
+    {
+        if (client.available())
+        {
+            int c = client.read();
+            if (c >= 0)
+            {
+                outBuf[bytesRead++] = (char)c;
+                lastRx = millis();
+            }
+        }
+        else
+        {
+            delay(1);
+        }
+    }
+    outBuf[bytesRead] = '\0';
+    return bytesRead;
+}
+
+static void replyJsonStatus(WiFiClient &client, const char *httpStatus, const char *jsonBody, bool allowCors)
+{
+    client.printf("HTTP/1.1 %s\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n", httpStatus);
+    if (allowCors)
+        client.print("Access-Control-Allow-Origin: *\r\n");
+    client.print("\r\n");
+    client.println(jsonBody);
+}
+
 void ScribIt::handleHTTPRequests()
 {
     WiFiClient client = m_localServer->available();
@@ -277,23 +311,52 @@ void ScribIt::handleHTTPRequests()
         path = path.substring(0, qMark);
     }
 
-    //Read headers
-    uint16_t contentLen = 0;
-    while (client.available())
+    //Read headers (case-insensitive Content-Length & X-Scribit-Token, capped at 32 headers)
+    uint32_t contentLen = 0;
+    String reqToken = "";
+    uint8_t hdrCount = 0;
+    while (client.available() && hdrCount < 32)
     {
         String line = client.readStringUntil('\n');
-        if (line.indexOf("Content-Length:") >= 0)
-        {
-            contentLen = line.substring(line.indexOf(" ") + 1).toInt();
-        }
-        if (line.length() <= 1)
+        hdrCount++;
+        line.trim();
+        if (line.length() == 0)
             break; //End of headers
+        int colon = line.indexOf(':');
+        if (colon > 0)
+        {
+            String hName = line.substring(0, colon);
+            String hVal = line.substring(colon + 1);
+            hName.trim();
+            hVal.trim();
+            if (hName.equalsIgnoreCase("Content-Length"))
+            {
+                long v = hVal.toInt();
+                contentLen = (v > 0) ? (uint32_t)v : 0;
+            }
+            else if (hName.equalsIgnoreCase("X-Scribit-Token"))
+            {
+                reqToken = hVal;
+            }
+        }
+    }
+
+    bool allowCors = net.isApMode();
+
+    //In STA mode with an API token configured, protect all control/management endpoints.
+    //AP Recovery Mode is always unlocked so local /wifi setup & rollback can never lock you out.
+    bool requiresAuth = (method == "POST") || (path == "/samd");
+    if (requiresAuth && !net.isAuthorized(reqToken))
+    {
+        replyJsonStatus(client, "401 Unauthorized", "{\"error\":\"Unauthorized\"}", allowCors);
+        client.stop();
+        return;
     }
 
     //Route requests
-    if (path == "/status" && method == "GET")
+    if ((path == "/status" || path == "/api/status") && method == "GET")
     {
-        //Return device status
+        //Return device status + reboot log + network/recovery info (never secrets)
         const char *stateStr = "UNKNOWN";
         switch (m_state)
         {
@@ -326,13 +389,158 @@ void ScribIt::handleHTTPRequests()
 
         client.println("HTTP/1.1 200 OK");
         client.println("Content-Type: application/json");
-        client.println("Access-Control-Allow-Origin: *");
-        char rb[180];
+        client.println("Cache-Control: no-store");
+        if (allowCors)
+            client.println("Access-Control-Allow-Origin: *");
+        char rb[320];
         RebootLog::json(rb, sizeof(rb));
+        char netJson[360];
+        net.statusJsonFragment(netJson, sizeof(netJson));
         client.println();
-        client.printf("{\"state\":\"%s\",\"paused\":\"%s\",\"id\":\"%.2x%.2x%.2x%.2x%.2x%.2x\",\"version\":\"%s\",\"samd\":\"%s\",\"reset\":\"%s\",%s}\n",
+        client.printf("{\"state\":\"%s\",\"paused\":\"%s\",\"id\":\"%.2x%.2x%.2x%.2x%.2x%.2x\",\"version\":\"%s\",\"samd\":\"%s\",\"reset\":\"%s\",%s,%s}\n",
                       stateStr, pauseStr, m_ID[0], m_ID[1], m_ID[2], m_ID[3], m_ID[4], m_ID[5], FIRMWARE_VERSION,
-                      m_samdSynced ? "ok" : "not_detected", resetReasonStr(), rb);
+                      m_samdSynced ? "ok" : "not_detected", resetReasonStr(), rb, netJson);
+    }
+    else if (path == "/wifi" && method == "GET")
+    {
+        net.serveWifiSetupPage(client);
+    }
+    else if (path == "/wifi/status" && method == "GET")
+    {
+        char netJson[360];
+        net.statusJsonFragment(netJson, sizeof(netJson));
+        client.println("HTTP/1.1 200 OK");
+        client.println("Content-Type: application/json");
+        client.println("Cache-Control: no-store");
+        if (allowCors)
+            client.println("Access-Control-Allow-Origin: *");
+        client.println();
+        client.printf("{%s}\n", netJson);
+    }
+    else if (path == "/wifi/config" && method == "POST")
+    {
+        if (contentLen == 0 || contentLen > 320)
+        {
+            replyJsonStatus(client, "400 Bad Request", "{\"error\":\"Invalid JSON length\"}", allowCors);
+        }
+        else
+        {
+            char bodyBuf[321];
+            readHttpBody(client, contentLen, bodyBuf, 320);
+            StaticJsonBuffer<384> jb;
+            JsonObject &root = jb.parseObject(bodyBuf);
+            if (!root.success())
+            {
+                replyJsonStatus(client, "400 Bad Request", "{\"error\":\"Invalid JSON\"}", allowCors);
+            }
+            else if (root.containsKey("clear") && root["clear"].as<bool>())
+            {
+                net.clearCredentials();
+                replyJsonStatus(client, "200 OK", "{\"status\":\"cleared\",\"rebooting\":true}", allowCors);
+                client.stop();
+                delay(350);
+                ESP.restart();
+                return;
+            }
+            else
+            {
+                const char *newSsid = root["ssid"];
+                const char *newPass = root.containsKey("password") ? root["password"].as<const char *>() : "";
+                bool hasTok = root.containsKey("token");
+                const char *newTok = hasTok ? root["token"].as<const char *>() : "";
+                if (!newSsid || strlen(newSsid) == 0 || strlen(newSsid) > 32)
+                {
+                    replyJsonStatus(client, "400 Bad Request", "{\"error\":\"Valid SSID (1-32 chars) required\"}", allowCors);
+                }
+                else if (newPass && strlen(newPass) > 64)
+                {
+                    replyJsonStatus(client, "400 Bad Request", "{\"error\":\"Password too long (max 64)\"}", allowCors);
+                }
+                else if (hasTok && newTok && strlen(newTok) > 64)
+                {
+                    replyJsonStatus(client, "400 Bad Request", "{\"error\":\"Token too long (max 64)\"}", allowCors);
+                }
+                else if (net.saveConfig(newSsid, newPass ? newPass : "", hasTok, newTok ? newTok : ""))
+                {
+                    replyJsonStatus(client, "200 OK", "{\"status\":\"saved\",\"rebooting\":true}", allowCors);
+                    client.stop();
+                    delay(350);
+                    ESP.restart();
+                    return;
+                }
+                else
+                {
+                    replyJsonStatus(client, "500 Internal Server Error", "{\"error\":\"NVS save failed\"}", allowCors);
+                }
+            }
+        }
+    }
+    else if (path == "/ota/enable" && method == "POST")
+    {
+        uint32_t seconds = 300;
+        if (contentLen > 0 && contentLen <= 128)
+        {
+            char bodyBuf[129];
+            readHttpBody(client, contentLen, bodyBuf, 128);
+            StaticJsonBuffer<192> jb;
+            JsonObject &root = jb.parseObject(bodyBuf);
+            if (root.success() && root.containsKey("seconds"))
+            {
+                long s = root["seconds"].as<long>();
+                if (s >= 10 && s <= 900)
+                    seconds = (uint32_t)s;
+            }
+        }
+        net.enableOtaWindow(seconds * 1000UL);
+        char resp[160];
+        snprintf(resp, sizeof(resp), "{\"status\":\"ota_enabled\",\"seconds\":%u,\"slot\":\"%s\"}",
+                 (unsigned)seconds, net.runningSlotLabel());
+        replyJsonStatus(client, "200 OK", resp, allowCors);
+    }
+    else if (path == "/ota/disable" && method == "POST")
+    {
+        net.disableOtaWindow();
+        replyJsonStatus(client, "200 OK", "{\"status\":\"ota_disabled\"}", allowCors);
+    }
+    else if (path == "/rollback" && method == "POST")
+    {
+        bool confirmed = false;
+        if (contentLen > 0 && contentLen <= 128)
+        {
+            char bodyBuf[129];
+            readHttpBody(client, contentLen, bodyBuf, 128);
+            StaticJsonBuffer<192> jb;
+            JsonObject &root = jb.parseObject(bodyBuf);
+            if (root.success())
+            {
+                const char *c = root["confirm"];
+                if (c && strcmp(c, "rollback") == 0)
+                    confirmed = true;
+            }
+        }
+        if (!confirmed)
+        {
+            replyJsonStatus(client, "400 Bad Request", "{\"error\":\"Must pass {\\\"confirm\\\":\\\"rollback\\\"}\"}", allowCors);
+        }
+        else if (!net.otherSlotValid())
+        {
+            replyJsonStatus(client, "409 Conflict", "{\"error\":\"No valid alternate firmware slot available\"}", allowCors);
+        }
+        else
+        {
+            const char *target = net.otherSlotLabel();
+            if (net.rollbackToOtherSlot())
+            {
+                char resp[128];
+                snprintf(resp, sizeof(resp), "{\"status\":\"rolling_back\",\"target_slot\":\"%s\"}", target);
+                replyJsonStatus(client, "200 OK", resp, allowCors);
+                client.stop();
+                delay(350);
+                ESP.restart();
+                return;
+            }
+            replyJsonStatus(client, "500 Internal Server Error", "{\"error\":\"Failed switching boot partition\"}", allowCors);
+        }
     }
     else if (path == "/upload" && method == "POST")
     {
@@ -353,38 +561,62 @@ void ScribIt::handleHTTPRequests()
         }
         else
         {
-            // Run the uploaded g-code as-is. (The converter emits its own correct
-            // pen-home; the old auto-prepended header homed to the wrong Z and
-            // stalled every pen-down — removed.)
-            String gcode = "";
-            uint16_t bytesRead = 0;
-            while (bytesRead < contentLen && client.available())
+            // Stream uploaded G-code directly to SPIFFS in 512B chunks (fixes uint16_t wrap & heap OOM, ESP-H2)
+            SPIFFS.remove(SI_TEMPORARY_GCODE_PATH);
+            File outFile = SPIFFS.open(SI_TEMPORARY_GCODE_PATH, FILE_WRITE);
+            if (!outFile)
             {
-                char c = client.read();
-                gcode += c;
-                bytesRead++;
-            }
-
-            //Save to SPIFFS
-            if (saveGcodeStringInFile(gcode, SI_TEMPORARY_GCODE_PATH))
-            {
-                client.println("HTTP/1.1 200 OK");
-                client.println("Content-Type: application/json");
-                client.println("Access-Control-Allow-Origin: *");
-                client.println();
-                client.printf("{\"status\":\"uploaded\",\"size\":%d}\n", bytesRead);
-
-                //Start printing
-                setState(SI_PRINTING);
-                sm.streamLocalFile();
+                replyJsonStatus(client, "500 Internal Server Error", "{\"error\":\"SPIFFS open failed\"}", allowCors);
             }
             else
             {
-                client.println("HTTP/1.1 500 Internal Server Error");
-                client.println("Content-Type: application/json");
-                client.println("Access-Control-Allow-Origin: *");
-                client.println();
-                client.println("{\"error\":\"SPIFFS write failed\"}");
+                uint8_t chunk[512];
+                uint32_t bytesRead = 0;
+                uint32_t lastRx = millis();
+                bool writeOk = true;
+                while (bytesRead < contentLen && (millis() - lastRx) < 1000)
+                {
+                    int avail = client.available();
+                    if (avail > 0)
+                    {
+                        uint32_t want = contentLen - bytesRead;
+                        size_t toRead = (size_t)avail;
+                        if (toRead > sizeof(chunk)) toRead = sizeof(chunk);
+                        if (toRead > want) toRead = (size_t)want;
+                        size_t got = client.read(chunk, toRead);
+                        if (got > 0)
+                        {
+                            if (outFile.write(chunk, got) != got)
+                            {
+                                writeOk = false;
+                                break;
+                            }
+                            bytesRead += (uint32_t)got;
+                            lastRx = millis();
+                        }
+                    }
+                    else
+                    {
+                        delay(1);
+                    }
+                }
+                outFile.close();
+
+                if (writeOk && bytesRead == contentLen)
+                {
+                    char resp[96];
+                    snprintf(resp, sizeof(resp), "{\"status\":\"uploaded\",\"size\":%lu}", (unsigned long)bytesRead);
+                    replyJsonStatus(client, "200 OK", resp, allowCors);
+
+                    //Start printing
+                    setState(SI_PRINTING);
+                    sm.streamLocalFile();
+                }
+                else
+                {
+                    SPIFFS.remove(SI_TEMPORARY_GCODE_PATH);
+                    replyJsonStatus(client, "500 Internal Server Error", "{\"error\":\"SPIFFS write incomplete\"}", allowCors);
+                }
             }
         }
     }
@@ -455,57 +687,17 @@ void ScribIt::handleHTTPRequests()
             }
         }
     }
-    else if (path == "/api/status" && method == "GET")
-    {
-        const char *stateStr = "UNKNOWN";
-        switch (m_state)
-        {
-        case SI_IDLE:     stateStr = "IDLE";     break;
-        case SI_PRINTING: stateStr = "PRINTING"; break;
-        case SI_ERASING:  stateStr = "ERASING";  break;
-        case SI_BOOT:     stateStr = "BOOT";     break;
-        case SI_ERROR:    stateStr = "ERROR";    break;
-        default:                                break;
-        }
-
-        PausedState ps = sm.getPausedState();
-        const char *pauseStr = "running";
-        if (ps == SIPS_PAUSED)     pauseStr = "paused";
-        else if (ps == SIPS_REQUESTED) pauseStr = "pausing";
-
-        client.println("HTTP/1.1 200 OK");
-        client.println("Content-Type: application/json");
-        client.println("Access-Control-Allow-Origin: *");
-        char rb[180];
-        RebootLog::json(rb, sizeof(rb));
-        client.println();
-        client.printf(
-            "{\"state\":\"%s\",\"paused\":\"%s\",\"id\":\"%.2x%.2x%.2x%.2x%.2x%.2x\",\"version\":\"%s\",\"samd\":\"%s\",\"reset\":\"%s\",%s}\\n",
-            stateStr, pauseStr,
-            m_ID[0], m_ID[1], m_ID[2], m_ID[3], m_ID[4], m_ID[5],
-            FIRMWARE_VERSION,
-            m_samdSynced ? "ok" : "not_detected", resetReasonStr(), rb);
-    }
     else if (path == "/gcode" && method == "POST")
     {
-        // Send raw g-code line(s) directly to serial manager
-        if (contentLen == 0 || contentLen > 4096)
+        // Send raw g-code line directly to serial manager (capped at 110 bytes to prevent currLine[128] overflow, ESP-C1)
+        if (contentLen == 0 || contentLen > 110)
         {
-            client.println("HTTP/1.1 400 Bad Request");
-            client.println("Content-Type: application/json");
-            client.println();
-            client.println("{\"error\":\"Invalid content\"}");
+            replyJsonStatus(client, "400 Bad Request", "{\"error\":\"Invalid content length (1-110 bytes)\"}", allowCors);
         }
         else
         {
-            String gcodeCmd = "";
-            uint16_t bytesRead = 0;
-            while (bytesRead < contentLen && client.available())
-            {
-                char c = client.read();
-                gcodeCmd += c;
-                bytesRead++;
-            }
+            char gcodeBuf[112];
+            uint32_t bytesRead = readHttpBody(client, contentLen, gcodeBuf, 110);
             // Optional idempotency: the browser tags each streamed line with an
             // increasing sequence (?n=NNN). If a request's ack is lost the browser
             // re-sends the SAME seq; we must ack it WITHOUT re-queuing, or a retried
@@ -523,10 +715,10 @@ void ScribIt::handleHTTPRequests()
             else
             {
                 // Breadcrumb the line we're about to handle so a crash here is pinpointed.
-                RebootLog::mark("gcode", seq >= 0 ? (uint32_t)seq : 0, gcodeCmd.c_str());
+                RebootLog::mark("gcode", seq >= 0 ? (uint32_t)seq : 0, gcodeBuf);
                 // Report whether the line was accepted so the browser can apply
                 // backpressure (the extra-line buffer is small; "full" means retry).
-                bool accepted = sm.addLineToStream(gcodeCmd.c_str());
+                bool accepted = sm.addLineToStream(gcodeBuf);
                 if (accepted && seq >= 0)
                     sm.setLastStreamSeq(seq);   //Advance only on real acceptance
                 status = accepted ? "queued" : "full";
@@ -534,9 +726,10 @@ void ScribIt::handleHTTPRequests()
 
             client.println("HTTP/1.1 200 OK");
             client.println("Content-Type: application/json");
-            client.println("Access-Control-Allow-Origin: *");
+            if (allowCors)
+                client.println("Access-Control-Allow-Origin: *");
             client.println();
-            client.printf("{\"status\":\"%s\",\"len\":%d}\n", status, bytesRead);
+            client.printf("{\"status\":\"%s\",\"len\":%lu}\n", status, (unsigned long)bytesRead);
         }
     }
     else if (path == "/stream/start" && method == "POST")
