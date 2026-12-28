@@ -440,6 +440,10 @@
         <button id="btn-stop" class="btn danger" disabled>Stop</button>
       </div>
       <button id="btn-estop" class="btn danger estop">■ EMERGENCY STOP</button>
+      <div class="ctrl-park-actions">
+        <button id="btn-pen-normal" type="button" class="btn secondary">↑ Retract Pen (Normal Up)</button>
+        <button id="btn-ctrl-park" type="button" class="btn secondary">⌂ Return to Idle / Park</button>
+      </div>
       <p class="settings-hint"><b>Stop</b> aborts the current move and keeps the robot held in place.
         <b>Emergency Stop</b> also cuts motor power to halt a jam/grinding — the robot is no longer
         held, so <b>support it first; it can drop.</b></p>
@@ -557,7 +561,7 @@
       </div>
 
       <div class="calib-step">
-        <label class="step-label"><span class="step-num">2</span> Pen position</label>
+        <label class="step-label"><span class="step-num">2</span> Robot idle / park position (home)</label>
         <div class="seg-toggle" id="calib-method">
           <button type="button" class="seg active" data-method="position">Offset + drop</button>
           <button type="button" class="seg" data-method="strings">String lengths</button>
@@ -587,16 +591,24 @@
       </div>
 
       <div class="calib-step">
-        <label class="step-label"><span class="step-num">3</span> Canvas size <span class="hint">(optional)</span></label>
+        <label class="step-label"><span class="step-num">3</span> Whiteboard canvas <span class="hint">(size &amp; center on wall)</span></label>
         <div class="input-row">
           <label>Canvas width</label>
-          <input type="number" id="calib-canvas-w" placeholder="e.g. 800" min="0">
+          <input type="number" id="calib-canvas-w" placeholder="e.g. 1600" min="0">
         </div>
         <div class="input-row">
           <label>Canvas height</label>
-          <input type="number" id="calib-canvas-h" placeholder="e.g. 600" min="0">
+          <input type="number" id="calib-canvas-h" placeholder="e.g. 800" min="0">
         </div>
-        <span class="hint">Your drawing area on the wall. Drawings bigger than this — or that would climb into the anchors — are blocked before they run. Leave blank to disable.</span>
+        <div class="input-row">
+          <label>Board center from LEFT anchor</label>
+          <input type="number" id="calib-board-x" placeholder="blank = draw at robot home" min="0">
+        </div>
+        <div class="input-row">
+          <label>Board center drop below anchors</label>
+          <input type="number" id="calib-board-y" placeholder="blank = draw at robot home" min="0">
+        </div>
+        <span class="hint">Set Board center to decouple your drawing area from the robot's idle/park corner: drawings automatically travel pen-up to the whiteboard, draw there, and return to your idle/park corner when done.</span>
       </div>
 
       <div class="calib-viz">
@@ -632,7 +644,12 @@
           <button type="button" class="jog-btn jb-right" id="jog-right" aria-label="move right">▶</button>
           <button type="button" class="jog-btn jb-down"  id="jog-down"  aria-label="move down">▼</button>
         </div>
-        <p class="section-hint">Nudge the robot with the pen up — true up / down / left / right. The tracked position updates after each move. Make sure pens are lifted first.</p>
+        <div class="jog-park-actions" id="jog-park-actions">
+          <button type="button" class="btn secondary" id="jog-go-park">⌂ Return to Idle / Park</button>
+          <button type="button" class="btn secondary" id="jog-go-center">⊕ Test: Move to Board Center</button>
+          <button type="button" class="btn primary" id="jog-set-park">📌 Set Current Pos as Idle Park</button>
+        </div>
+        <p class="section-hint">Nudge the robot with the pen up — true up / down / left / right. Use <b>Set Current Pos as Idle Park</b> to save where the robot rests when idle without moving your whiteboard canvas.</p>
       </div>
     </section>
 
@@ -733,6 +750,7 @@
     <span class="ab-pct" id="ab-pct"></span>
     <button id="ab-pause" class="ab-btn ab-pause" type="button">⏸ Pause</button>
     <button id="ab-stop" class="ab-btn ab-stop" type="button">■ Stop</button>
+    <button id="ab-pen-home" class="ab-btn" type="button" title="Retract pen back to normal UP position">↑ Pen Up</button>
   </div>
 
   <script src="qrcode.js"></script>
