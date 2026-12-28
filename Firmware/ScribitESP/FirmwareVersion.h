@@ -4,6 +4,6 @@
 #ifndef FIRMWARE_VERSION_H
 #define FIRMWARE_VERSION_H
 
-#define FIRMWARE_VERSION "1.7.9-bf1"
+#define FIRMWARE_VERSION "1.7.9"
 
 #endif // FIRMWARE_VERSION_H

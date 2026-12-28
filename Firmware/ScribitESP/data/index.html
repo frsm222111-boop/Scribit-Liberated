@@ -54,6 +54,10 @@
         <span class="status-dot" id="status-dot"></span>
         <span id="status-text">Connecting…</span>
       </div>
+      <div id="ap-wifi-banner" class="ap-wifi-banner hidden">
+        <span id="ap-wifi-banner-text">Hotspot Mode — connect Scribit to your home 2.4 GHz Wi-Fi for stronger, faster control.</span>
+        <button type="button" class="btn-mini ap-wifi-cta" data-goto="wifi">Set up Wi-Fi →</button>
+      </div>
     </header>
 
     <!-- Two-level nav: 4 primary areas up top, contextual sub-switcher below.
@@ -94,6 +98,7 @@
       </div>
       <div class="home-cards">
         <div class="home-card" data-goto="calibration"><div class="home-card-t">① Calibrate</div><div class="home-card-d">Measure your wall once</div></div>
+        <div class="home-card" data-goto="wifi"><div class="home-card-t">📶 Wi-Fi Setup</div><div class="home-card-d">Join your home 2.4 GHz Wi-Fi</div></div>
         <div class="home-card" data-goto="gallery"><div class="home-card-t">Gallery</div><div class="home-card-d">~70 ready-to-draw designs</div></div>
         <div class="home-card" data-goto="upload"><div class="home-card-t">Upload</div><div class="home-card-d">Your own SVG / G-code</div></div>
         <div class="home-card" data-goto="generative"><div class="home-card-t">Generative</div><div class="home-card-d">Spirographs, mazes &amp; more</div></div>
@@ -389,6 +394,74 @@
       <div class="gen-actions">
         <button id="qr-download" class="btn secondary">Download G-code</button>
         <button id="qr-send" class="btn primary">Send to Robot</button>
+      </div>
+    </section>
+
+    <section class="wifi-setup hidden" data-tab="wifi">
+      <h2>Wi-Fi &amp; Recovery</h2>
+      <p class="section-hint">Connect your Scribit to a <b>2.4 GHz</b> home Wi-Fi network so you can control it from any device on your network without switching hotspots. If it ever can't connect, it automatically falls back to its built-in <code>ScribIt-XXXXXX</code> hotspot.</p>
+
+      <div class="wifi-card">
+        <h3>Current Connection</h3>
+        <div class="info-grid">
+          <div class="info-row"><span class="info-label">Mode</span><span class="info-value" id="wifi-cur-mode">—</span></div>
+          <div class="info-row"><span class="info-label">Network</span><span class="info-value" id="wifi-cur-ssid">—</span></div>
+          <div class="info-row"><span class="info-label">IP Address</span><span class="info-value" id="wifi-cur-ip">—</span></div>
+          <div class="info-row"><span class="info-label">Signal</span><span class="info-value" id="wifi-cur-rssi">—</span></div>
+          <div class="info-row"><span class="info-label">Firmware Slot</span><span class="info-value" id="wifi-cur-slot">—</span></div>
+          <div class="info-row"><span class="info-label">OTA Port (3232)</span><span class="info-value" id="wifi-cur-ota">—</span></div>
+        </div>
+        <p class="settings-hint hidden" id="wifi-cur-reason"></p>
+      </div>
+
+      <div class="wifi-card">
+        <h3>Connect to Home Wi-Fi (2.4 GHz)</h3>
+        <div class="wifi-scan-row">
+          <button type="button" id="wifi-scan-btn" class="btn secondary">Scan Nearby 2.4 GHz Networks</button>
+          <span class="settings-hint" id="wifi-scan-status"></span>
+        </div>
+        <div id="wifi-scan-list" class="wifi-scan-list hidden"></div>
+
+        <div class="gen-row">
+          <label for="wifi-ssid">Network name (SSID)</label>
+          <input type="text" id="wifi-ssid" class="set-input" maxlength="32" autocomplete="off" placeholder="Your 2.4 GHz Wi-Fi name">
+        </div>
+        <div class="gen-row">
+          <label for="wifi-pass">Wi-Fi password</label>
+          <input type="password" id="wifi-pass" class="set-input" maxlength="64" autocomplete="new-password" placeholder="Leave blank for open network">
+          <button type="button" id="wifi-pass-toggle" class="btn-mini">Show</button>
+        </div>
+
+        <details class="wifi-adv">
+          <summary>Advanced — Optional API Token (for backend proxies)</summary>
+          <p class="settings-hint">Leave blank for direct browser control on your home network. Only set a token if you control Scribit through a reverse proxy or automation client that sends <code>X-Scribit-Token</code>.</p>
+          <div class="gen-row">
+            <label for="wifi-token">API Token</label>
+            <input type="password" id="wifi-token" class="set-input" maxlength="64" autocomplete="new-password" placeholder="Leave blank to keep existing">
+          </div>
+          <label class="toggle-row"><input type="checkbox" id="wifi-token-clear"><span class="toggle-label">Clear saved API token</span></label>
+        </details>
+
+        <div class="settings-actions">
+          <button type="button" id="wifi-save-btn" class="btn primary">Save &amp; Connect</button>
+          <button type="button" id="wifi-clear-btn" class="btn secondary">Forget Wi-Fi (Hotspot Only)</button>
+        </div>
+        <div id="wifi-msg" class="wifi-msg hidden"></div>
+      </div>
+
+      <div class="wifi-card">
+        <h3>Built-in Safety &amp; Recovery</h3>
+        <ul class="wifi-recovery-list">
+          <li><b>20 s Boot Fallback:</b> If your router is down or password is wrong, Scribit automatically returns to its <code>ScribIt-XXXXXX</code> hotspot.</li>
+          <li><b>75 s Idle Fallback:</b> If home Wi-Fi drops while idle, it automatically re-opens its hotspot (never interrupts an active draw).</li>
+          <li><b>5 s LED Button Reset:</b> Hold the top LED button for 5 seconds (double blue blink) to erase saved Wi-Fi and reboot to hotspot mode.</li>
+          <li><b>Power-Cycle Rescue:</b> Power-cycle <b>3× quickly</b> (every ~5 s) to force Recovery Hotspot + OTA mode; <b>5× quickly</b> rolls back to the alternate firmware slot.</li>
+        </ul>
+        <div class="settings-actions">
+          <button type="button" id="wifi-ota-on" class="btn secondary">Open 5-Min OTA Window</button>
+          <button type="button" id="wifi-ota-off" class="btn secondary hidden">Close OTA Window</button>
+          <button type="button" id="wifi-rollback-btn" class="btn danger" disabled>Rollback Firmware Slot</button>
+        </div>
       </div>
     </section>
 

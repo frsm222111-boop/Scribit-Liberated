@@ -72,6 +72,9 @@ public:
     // Serves offline HTML Wi-Fi / Recovery / Rollback page on GET /wifi.
     void serveWifiSetupPage(class WiFiClient &client) const;
 
+    // Scans nearby 2.4 GHz Wi-Fi networks and serves deduplicated JSON on GET /wifi/scan.
+    void serveWifiScanJson(class WiFiClient &client, bool allowCors);
+
 private:
     void startApMode(const char *reason, RGBLEDs &leds);
     bool tryStaConnect(RGBLEDs &leds, void (*pollButtonCb)());

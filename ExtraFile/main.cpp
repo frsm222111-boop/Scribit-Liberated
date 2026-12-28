@@ -30,7 +30,7 @@ bool loopTaskWDTEnabled;
 
 SemaphoreHandle_t UARTmutex;
 
-// BoxFox hardening: controlled by NetRecovery on Core 1, read only by OTATask on Core 0.
+// Controlled by NetRecovery on Core 1, read only by OTATask on Core 0.
 // Defaults to TRUE at boot so any early crash or AP Recovery Mode always keeps port 3232
 // ArduinoOTA open and unbrickable. Closed (UDP socket stopped) during normal STA operation
 // until explicitly opened via authenticated POST /ota/enable or Recovery AP fallback.

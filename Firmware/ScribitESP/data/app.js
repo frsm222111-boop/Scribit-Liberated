@@ -512,6 +512,7 @@ async function pollStatus() {
       infoSerial.textContent = s.id.slice(0, 16);
     }
     if (s.version) infoFirmware.textContent = s.version;
+    if (typeof window._renderWifiStatus === 'function') window._renderWifiStatus(s.net || null);
     return true;
   } catch (e) {
     connInfo.textContent = 'Disconnected';
@@ -2380,7 +2381,7 @@ if (penInvert) {
   var GROUPS = {
     home:   { subs: [['home', 'Home']] },
     create: { subs: [['gallery', 'Gallery'], ['upload', 'Upload'], ['generative', 'Generate'], ['image', 'Image'], ['text', 'Text'], ['draw', 'Draw'], ['qr', 'QR']] },
-    setup:  { subs: [['calibration', 'Calibrate'], ['caltest', 'Test'], ['controls', 'Controls'], ['settings', 'Settings']] },
+    setup:  { subs: [['calibration', 'Calibrate'], ['caltest', 'Test'], ['controls', 'Controls'], ['wifi', 'Wi-Fi'], ['settings', 'Settings']] },
     about:  { subs: [['about', 'Our Story']] }
   };
   var topnav = document.getElementById('topnav');
@@ -3473,4 +3474,230 @@ function buildDiagnosticReport(userText) {
     setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
     showToast('Diagnostic report downloaded', 'success');
   });
+})();
+
+// ===== Local Wi-Fi Setup, Network Scanner & 4-Layer Recovery Controls =====
+(function wifiSetup() {
+  var banner = document.getElementById('ap-wifi-banner');
+  var bannerText = document.getElementById('ap-wifi-banner-text');
+  var modeEl = document.getElementById('wifi-cur-mode');
+  var ssidEl = document.getElementById('wifi-cur-ssid');
+  var ipEl = document.getElementById('wifi-cur-ip');
+  var rssiEl = document.getElementById('wifi-cur-rssi');
+  var slotEl = document.getElementById('wifi-cur-slot');
+  var otaEl = document.getElementById('wifi-cur-ota');
+  var reasonEl = document.getElementById('wifi-cur-reason');
+  var scanBtn = document.getElementById('wifi-scan-btn');
+  var scanStatus = document.getElementById('wifi-scan-status');
+  var scanList = document.getElementById('wifi-scan-list');
+  var ssidIn = document.getElementById('wifi-ssid');
+  var passIn = document.getElementById('wifi-pass');
+  var passToggle = document.getElementById('wifi-pass-toggle');
+  var tokIn = document.getElementById('wifi-token');
+  var tokClear = document.getElementById('wifi-token-clear');
+  var saveBtn = document.getElementById('wifi-save-btn');
+  var clearBtn = document.getElementById('wifi-clear-btn');
+  var msgBox = document.getElementById('wifi-msg');
+  var otaOnBtn = document.getElementById('wifi-ota-on');
+  var otaOffBtn = document.getElementById('wifi-ota-off');
+  var rbBtn = document.getElementById('wifi-rollback-btn');
+  if (!modeEl || !ssidIn) return;
+
+  var REASON_LABELS = {
+    no_wifi_config: 'No home Wi-Fi configured yet.',
+    sta_boot_timeout: 'Could not reach saved Wi-Fi on boot (20 s timeout) — fell back to hotspot.',
+    sta_idle_lost: 'Home Wi-Fi dropped while idle — fell back to hotspot.',
+    power_cycle_rescue: 'Recovery Hotspot activated via 3× power-cycle rescue.',
+    rollback_unavailable: 'Alternate firmware slot not bootable — started Recovery Hotspot.'
+  };
+
+  function showMsg(text, tone) {
+    if (!msgBox) return;
+    msgBox.textContent = text;
+    msgBox.className = 'wifi-msg' + (tone ? ' wifi-msg-' + tone : '');
+    msgBox.classList.remove('hidden');
+  }
+
+  function rssiLabel(rssi) {
+    if (typeof rssi !== 'number' || rssi >= 0) return '—';
+    var q = rssi >= -55 ? 'Excellent' : (rssi >= -67 ? 'Good' : (rssi >= -75 ? 'Fair' : 'Weak'));
+    return q + ' (' + rssi + ' dBm)';
+  }
+
+  function renderNet(net) {
+    if (!net) return;
+    var isAp = net.mode === 'ap';
+    if (banner) {
+      banner.classList.toggle('hidden', !isAp);
+      if (isAp && bannerText) {
+        bannerText.textContent = 'Hotspot Mode (' + (net.ssid || 'ScribIt') + ') — connect to your home 2.4 GHz Wi-Fi for faster, stronger control.';
+      }
+    }
+    modeEl.textContent = isAp ? 'Hotspot (AP)' : 'Home Wi-Fi (STA)';
+    ssidEl.textContent = net.ssid || '—';
+    ipEl.textContent = net.ip ? ('http://' + net.ip + ':8888') : '—';
+    rssiEl.textContent = isAp ? 'Hotspot active' : rssiLabel(net.rssi);
+    slotEl.textContent = (net.slot || '?') + (net.rollback_ready ? (' (alt: ' + (net.other_slot || '?') + ' ready)') : '');
+    if (net.ota_open) {
+      otaEl.textContent = isAp ? 'Open (Recovery AP)' : ('Open (' + (net.ota_sec || 0) + 's left)');
+    } else {
+      otaEl.textContent = 'Locked (closed)';
+    }
+    if (reasonEl) {
+      var rText = isAp && net.ap_reason ? (REASON_LABELS[net.ap_reason] || ('Hotspot reason: ' + net.ap_reason)) : '';
+      reasonEl.textContent = rText;
+      reasonEl.classList.toggle('hidden', !rText);
+    }
+    if (net.saved_ssid && !ssidIn.value && document.activeElement !== ssidIn) {
+      ssidIn.value = net.saved_ssid;
+    }
+    if (otaOnBtn && otaOffBtn) {
+      otaOnBtn.classList.toggle('hidden', isAp || !!net.ota_open);
+      otaOffBtn.classList.toggle('hidden', isAp || !net.ota_open);
+    }
+    if (rbBtn) {
+      rbBtn.disabled = !net.rollback_ready;
+      rbBtn.textContent = net.rollback_ready
+        ? ('Rollback to ' + (net.other_slot || 'Alternate Slot'))
+        : 'Rollback Unavailable';
+    }
+  }
+  window._renderWifiStatus = renderNet;
+
+  async function postWifiJson(path, body) {
+    var r = await fetch(API_BASE + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {})
+    });
+    var txt = await r.text();
+    var data = {};
+    try { data = JSON.parse(txt); } catch (e) {}
+    if (!r.ok) throw new Error(data.detail || data.error || ('HTTP ' + r.status));
+    return data;
+  }
+
+  if (passToggle && passIn) {
+    passToggle.addEventListener('click', function () {
+      var show = passIn.type === 'password';
+      passIn.type = show ? 'text' : 'password';
+      passToggle.textContent = show ? 'Hide' : 'Show';
+    });
+  }
+
+  if (scanBtn) {
+    scanBtn.addEventListener('click', async function () {
+      scanBtn.disabled = true;
+      if (scanStatus) scanStatus.textContent = 'Scanning 2.4 GHz networks (~2 s)…';
+      try {
+        var r = await fetch(API_BASE + '/wifi/scan', { signal: AbortSignal.timeout(10000) });
+        var data = await r.json();
+        if (!r.ok) throw new Error(data.detail || data.error || ('HTTP ' + r.status));
+        var nets = Array.isArray(data.networks) ? data.networks : [];
+        while (scanList.firstChild) scanList.removeChild(scanList.firstChild);
+        if (!nets.length) {
+          if (scanStatus) scanStatus.textContent = 'No 2.4 GHz networks found — type SSID manually.';
+          scanList.classList.add('hidden');
+        } else {
+          if (scanStatus) scanStatus.textContent = 'Tap a network to select (' + nets.length + ' found):';
+          nets.forEach(function (n) {
+            var b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'wifi-net-btn';
+            var nameSpan = document.createElement('span');
+            nameSpan.className = 'wifi-net-name';
+            nameSpan.textContent = n.ssid;
+            var metaSpan = document.createElement('span');
+            metaSpan.className = 'wifi-net-meta';
+            metaSpan.textContent = (n.open ? 'Open' : 'WPA') + ' · Ch ' + n.ch + ' · ' + n.rssi + ' dBm';
+            b.appendChild(nameSpan);
+            b.appendChild(metaSpan);
+            b.addEventListener('click', function () {
+              ssidIn.value = n.ssid;
+              if (n.open) { passIn.value = ''; } else { passIn.focus(); }
+              showToast('Selected "' + n.ssid + '"', 'info');
+            });
+            scanList.appendChild(b);
+          });
+          scanList.classList.remove('hidden');
+        }
+      } catch (e) {
+        if (scanStatus) scanStatus.textContent = 'Scan failed: ' + e.message;
+      } finally {
+        scanBtn.disabled = false;
+      }
+    });
+  }
+
+  if (saveBtn) {
+    saveBtn.addEventListener('click', async function () {
+      var ssid = (ssidIn.value || '').trim();
+      var pass = passIn.value || '';
+      if (!ssid) { showMsg('Please enter your 2.4 GHz Wi-Fi network name (SSID).', 'err'); ssidIn.focus(); return; }
+      var body = { ssid: ssid, password: pass };
+      if (tokClear && tokClear.checked) { body.token = ''; }
+      else if (tokIn && tokIn.value) { body.token = tokIn.value; }
+
+      saveBtn.disabled = true;
+      try {
+        await postWifiJson('/wifi/config', body);
+        showMsg(
+          'Saved! Scribit is rebooting to join "' + ssid + '". Switch your phone/PC to "' + ssid +
+          '" and open Scribit at its router-assigned IP on port 8888 (hostname ScribIt-XXXXXX). ' +
+          'If it cannot connect within 20 seconds, it automatically returns to its hotspot.',
+          'ok'
+        );
+        showToast('Wi-Fi saved — rebooting…', 'success');
+      } catch (e) {
+        showMsg('Failed to save Wi-Fi: ' + e.message, 'err');
+      } finally {
+        saveBtn.disabled = false;
+      }
+    });
+  }
+
+  if (clearBtn) {
+    clearBtn.addEventListener('click', async function () {
+      if (!confirm('Forget saved Wi-Fi credentials and reboot Scribit into Hotspot Only mode?')) return;
+      clearBtn.disabled = true;
+      try {
+        await postWifiJson('/wifi/config', { clear: true });
+        ssidIn.value = ''; passIn.value = '';
+        showMsg('Wi-Fi cleared! Scribit is rebooting into its ScribIt-XXXXXX hotspot (http://192.168.240.1:8888).', 'ok');
+        showToast('Wi-Fi cleared — rebooting…', 'success');
+      } catch (e) {
+        showMsg('Clear failed: ' + e.message, 'err');
+      } finally {
+        clearBtn.disabled = false;
+      }
+    });
+  }
+
+  if (otaOnBtn) {
+    otaOnBtn.addEventListener('click', async function () {
+      try {
+        await postWifiJson('/ota/enable', { seconds: 300 });
+        showMsg('OTA port 3232 opened for 5 minutes (use espota.py to flash).', 'ok');
+        pollStatus();
+      } catch (e) { showMsg('OTA enable failed: ' + e.message, 'err'); }
+    });
+  }
+  if (otaOffBtn) {
+    otaOffBtn.addEventListener('click', async function () {
+      try {
+        await postWifiJson('/ota/disable', {});
+        showMsg('OTA port 3232 closed.', 'ok');
+        pollStatus();
+      } catch (e) { showMsg('OTA disable failed: ' + e.message, 'err'); }
+    });
+  }
+  if (rbBtn) {
+    rbBtn.addEventListener('click', async function () {
+      if (!confirm('Switch boot partition back to the alternate firmware slot and reboot now?')) return;
+      try {
+        var res = await postWifiJson('/rollback', { confirm: 'rollback' });
+        showMsg('Rolling back to ' + (res.target_slot || 'alternate slot') + ' and rebooting…', 'ok');
+      } catch (e) { showMsg('Rollback failed: ' + e.message, 'err'); }
+    });
+  }
 })();

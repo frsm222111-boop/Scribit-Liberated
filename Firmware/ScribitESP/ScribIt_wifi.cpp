@@ -345,7 +345,7 @@ void ScribIt::handleHTTPRequests()
 
     //In STA mode with an API token configured, protect all control/management endpoints.
     //AP Recovery Mode is always unlocked so local /wifi setup & rollback can never lock you out.
-    bool requiresAuth = (method == "POST") || (path == "/samd");
+    bool requiresAuth = (method == "POST") || (path == "/samd") || (path == "/wifi/scan");
     if (requiresAuth && !net.isAuthorized(reqToken))
     {
         replyJsonStatus(client, "401 Unauthorized", "{\"error\":\"Unauthorized\"}", allowCors);
@@ -416,6 +416,17 @@ void ScribIt::handleHTTPRequests()
             client.println("Access-Control-Allow-Origin: *");
         client.println();
         client.printf("{%s}\n", netJson);
+    }
+    else if (path == "/wifi/scan" && method == "GET")
+    {
+        if (m_state != SI_IDLE)
+        {
+            replyJsonStatus(client, "409 Conflict", "{\"error\":\"Cannot scan Wi-Fi while busy\"}", allowCors);
+        }
+        else
+        {
+            net.serveWifiScanJson(client, allowCors);
+        }
     }
     else if (path == "/wifi/config" && method == "POST")
     {

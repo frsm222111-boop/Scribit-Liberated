@@ -28,7 +28,7 @@ pre{background:#0b1020;padding:10px;border-radius:6px;overflow:auto;font-size:.8
 <h1>Scribit Wi-Fi &amp; Recovery</h1>
 <div class="card"><h2>Status</h2><pre id="st">Loading...</pre></div>
 <div class="card"><h2>Connect to Local Wi-Fi (STA)</h2>
-<label>SSID (2.4 GHz)</label><input id="ssid" maxlength="32" placeholder="theAether">
+<label>SSID (2.4 GHz)</label><input id="ssid" maxlength="32" placeholder="YourHomeWiFi">
 <label>Wi-Fi Password</label><input id="pass" type="password" maxlength="64">
 <label>API Token (optional, leave blank to keep current)</label><input id="tok" type="password" maxlength="64">
 <button onclick="saveWifi()">Save &amp; Reboot</button>
@@ -492,4 +492,99 @@ void NetRecovery::serveWifiSetupPage(WiFiClient &client) const
         client.write(chunk, n);
         off += n;
     }
+}
+
+void NetRecovery::serveWifiScanJson(WiFiClient &client, bool allowCors)
+{
+    struct NetEntry
+    {
+        char ssid[33];
+        int32_t rssi;
+        int32_t ch;
+        bool open;
+    };
+    static const int MAX_NETS = 15;
+    NetEntry nets[MAX_NETS];
+    int count = 0;
+
+    int n = WiFi.scanNetworks(false, false, false, 150);
+    if (n > 0)
+    {
+        for (int i = 0; i < n; i++)
+        {
+            String s = WiFi.SSID(i);
+            if (s.length() == 0)
+                continue; // skip hidden SSIDs
+            int32_t rssi = WiFi.RSSI(i);
+            int32_t ch = WiFi.channel(i);
+            bool isOpen = (WiFi.encryptionType(i) == WIFI_AUTH_OPEN);
+
+            // Deduplicate by SSID, keeping strongest RSSI
+            int dup = -1;
+            for (int j = 0; j < count; j++)
+            {
+                if (strncmp(nets[j].ssid, s.c_str(), sizeof(nets[j].ssid)) == 0)
+                {
+                    dup = j;
+                    break;
+                }
+            }
+            if (dup >= 0)
+            {
+                if (rssi > nets[dup].rssi)
+                {
+                    nets[dup].rssi = rssi;
+                    nets[dup].ch = ch;
+                    nets[dup].open = isOpen;
+                }
+            }
+            else if (count < MAX_NETS)
+            {
+                strlcpy(nets[count].ssid, s.c_str(), sizeof(nets[count].ssid));
+                nets[count].rssi = rssi;
+                nets[count].ch = ch;
+                nets[count].open = isOpen;
+                count++;
+            }
+        }
+    }
+    WiFi.scanDelete();
+
+    // WiFi.scanNetworks() enables STA briefly; return cleanly to pure AP mode if in AP recovery
+    if (m_mode == NET_AP)
+    {
+        WiFi.enableSTA(false);
+    }
+
+    // Sort strongest RSSI first
+    for (int i = 0; i < count; i++)
+    {
+        for (int j = i + 1; j < count; j++)
+        {
+            if (nets[j].rssi > nets[i].rssi)
+            {
+                NetEntry tmp = nets[i];
+                nets[i] = nets[j];
+                nets[j] = tmp;
+            }
+        }
+    }
+
+    client.println("HTTP/1.1 200 OK");
+    client.println("Content-Type: application/json");
+    client.println("Cache-Control: no-store");
+    if (allowCors)
+        client.println("Access-Control-Allow-Origin: *");
+    client.println();
+    client.print("{\"networks\":[");
+    for (int i = 0; i < count; i++)
+    {
+        char esc[68];
+        jsonEscape(nets[i].ssid, esc, sizeof(esc));
+        if (i > 0)
+            client.print(",");
+        client.printf("{\"ssid\":\"%s\",\"rssi\":%ld,\"ch\":%ld,\"open\":%s}",
+                      esc, (long)nets[i].rssi, (long)nets[i].ch, nets[i].open ? "true" : "false");
+    }
+    client.println("]}");
 }
