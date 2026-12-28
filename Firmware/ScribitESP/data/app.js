@@ -99,8 +99,9 @@ function makePenPicker(onChange) {
   // Round carousel hub with the 4 sockets clustered on the left (gap on the
   // right = the active/drawing position), matching the physical device:
   // slot1 upper-left, slot2 top, slot3 lower-left, slot4 bottom.
-  var SLOT_ANGLE = [-145, -95, 145, 95];  // degrees (0=right, +down)
-  var ROT = 90;                            // clockwise rotation of the whole cluster (deg)
+  // Arrange slots 1 -> 2 -> 3 -> 4 cleanly left-to-right across the top arc
+  var SLOT_ANGLE = [-175, -125, -55, -5];  // degrees (0=right, +down)
+  var ROT = 0;
   function render() {
     box.className = 'pen-rack carousel';
     box.innerHTML = '';
@@ -2563,6 +2564,21 @@ if (penInvert) {
     return strokes;
   }
   designSeg.addEventListener('click', function (e) { var b = e.target.closest('.seg'); if (!b) return; design = b.dataset.design; Array.prototype.forEach.call(designSeg.children, function (x) { x.classList.toggle('active', x === b); }); render(); });
+  function syncCaltestPenLabels() {
+    Array.prototype.forEach.call(penSeg.children, function (btn) {
+      var p = parseInt(btn.dataset.pen, 10);
+      if (!(p >= 1 && p <= 4)) return;
+      var infoP = PEN_RACK[p - 1] || { color: '#46c6f5', label: 'Pen ' + p };
+      while (btn.firstChild) btn.removeChild(btn.firstChild);
+      var dot = document.createElement('span');
+      dot.className = 'pen-dot';
+      dot.style.background = infoP.color;
+      btn.appendChild(dot);
+      btn.appendChild(document.createTextNode(p + ' · ' + infoP.label));
+    });
+  }
+  syncCaltestPenLabels();
+  document.addEventListener('pens-changed', function () { syncCaltestPenLabels(); render(); });
   penSeg.addEventListener('click', function (e) { var b = e.target.closest('.seg'); if (!b) return; penMode = b.dataset.pen; Array.prototype.forEach.call(penSeg.children, function (x) { x.classList.toggle('active', x === b); }); render(); });
   sizeEl.addEventListener('input', render);
   sendBtn.addEventListener('click', async function () {
