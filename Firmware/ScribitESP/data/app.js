@@ -282,24 +282,44 @@ function gcodeLines(gcode) {
 // anchors. Pre-send guard so a bad drawing is refused, not run (a runaway move is
 // what pulled a string bracket out during testing). calcPosition/calibMM are
 // defined later in the file but only referenced here at call time.
+function boardCenterMM(A, L, R) {
+  if (calibMM && calibMM.boardCenterX > 0 && calibMM.boardCenterY > 0) {
+    return { x: calibMM.boardCenterX, y: calibMM.boardCenterY, decoupled: true };
+  }
+  var p = calcPosition(A, L, R);
+  return { x: p.x, y: p.y, decoupled: false };
+}
 function gcodeLeavesCanvas(lines) {
-  var A = calibMM.anchor, L = calibMM.left, R = calibMM.right;
+  var A = calibMM.anchor;
+  var cur = (typeof jogCurrent === 'function' && jogCurrent()) || { L: calibMM.left, R: calibMM.right };
+  var L = cur.L, R = cur.R;
   if (!A || !L || !R) return null;
   var cw = calibMM.canvasW || 0, ch = calibMM.canvasH || 0;
-  var p0 = calcPosition(A, L, R);
-  var TOP = 40, SIDE = 20;   // mm clearance from the anchor line / anchors
+  var bc = boardCenterMM(A, calibMM.left, calibMM.right);
+  var TOP = 40, SIDE = 20;
+  var relMode = false, afterG91FirstZ = false, penZ = 0, penDown = false;
   for (var i = 0; i < lines.length; i++) {
     var m = lines[i];
+    if (m.indexOf('G90') === 0) { relMode = false; afterG91FirstZ = false; penZ = 0; penDown = false; continue; }
+    if (m.indexOf('G91') === 0) { relMode = true; afterG91FirstZ = true; penZ = 0; penDown = false; continue; }
     if (m.charAt(0) !== 'G') continue;
+    var zm = m.match(/Z(-?\d+(?:\.\d+)?)/);
+    if (zm && relMode) {
+      var dz = parseFloat(zm[1]);
+      if (afterG91FirstZ && Math.abs(dz + 70) < 0.5) { afterG91FirstZ = false; penZ = 0; penDown = false; }
+      else { afterG91FirstZ = false; if (Math.abs(Math.abs(dz) - 72) < 0.5) { penZ = 0; penDown = false; } else { penZ += dz; penDown = (penZ < -1); } }
+    }
     var xm = m.match(/X(-?\d+(?:\.\d+)?)/), ym = m.match(/Y(-?\d+(?:\.\d+)?)/);
-    if (!xm && !ym) continue;                  // Z-only / feedrate lines don't move XY
+    if (!xm && !ym) continue;
     if (xm) L += parseFloat(xm[1]);
-    if (ym) R += -parseFloat(ym[1]);           // G-code Y = -(right-string delta)
+    if (ym) R += -parseFloat(ym[1]);
     var p = calcPosition(A, L, R);
     if (p.y < TOP) return 'the robot would climb too close to the top anchors';
     if (p.x < SIDE || p.x > A - SIDE) return 'the robot would reach past an anchor';
-    if (cw > 0 && Math.abs(p.x - p0.x) > cw / 2 + 0.5) return 'the drawing is wider than your ' + Math.round(cw) + ' mm canvas';
-    if (ch > 0 && Math.abs(p.y - p0.y) > ch / 2 + 0.5) return 'the drawing is taller than your ' + Math.round(ch) + ' mm canvas';
+    if (penDown || !bc.decoupled) {
+      if (cw > 0 && Math.abs(p.x - bc.x) > cw / 2 + 1.0) return 'the drawing extends outside your ' + Math.round(cw) + ' mm whiteboard width';
+      if (ch > 0 && Math.abs(p.y - bc.y) > ch / 2 + 1.0) return 'the drawing extends outside your ' + Math.round(ch) + ' mm whiteboard height';
+    }
   }
   return null;
 }
@@ -962,10 +982,15 @@ function svgToGcode(svgText, anchorDist, leftLen, rightLen, opts) {
   var offY = opts.offsetY || 0;
   var dscale = opts.scale || 1;      // place-on-wall: resize the drawing about its own centre
   var pdir = opts.penDir || 1;       // pen-carousel rotation direction (configurable for the wrong-way bug)
-  var pd = SETTINGS.penDepth, seg = opts.segment || SETTINGS.segment;   // pen depth + max segment (opts.segment lets fills use coarser segments to shrink g-code)
+  var pd = SETTINGS.penDepth;
+  var seg = opts.segment || ((typeof effectiveBoardSegment === 'function') ? effectiveBoardSegment() : SETTINGS.segment);
+  var drawFeed = opts.feed || ((typeof effectiveBoardFeed === 'function') ? effectiveBoardFeed() : SETTINGS.feed);
 
-  var startX = (leftLen * leftLen - rightLen * rightLen + anchorDist * anchorDist) / (2 * anchorDist);
-  var startY = Math.sqrt(Math.max(0, leftLen * leftLen - startX * startX));
+  var parkL = leftLen, parkR = rightLen;
+  var runL = (typeof MACHINE_POS !== 'undefined' && MACHINE_POS && isFinite(MACHINE_POS.L) && isFinite(MACHINE_POS.R)) ? MACHINE_POS.L : leftLen;
+  var runR = (typeof MACHINE_POS !== 'undefined' && MACHINE_POS && isFinite(MACHINE_POS.L) && isFinite(MACHINE_POS.R)) ? MACHINE_POS.R : rightLen;
+  var bc = (typeof boardCenterMM === 'function') ? boardCenterMM(anchorDist, parkL, parkR) : calcPosition(anchorDist, parkL, parkR);
+  var startX = bc.x, startY = bc.y;
 
   var gcode = [
     '; Scribit Liberated — self-contained: home pen 1, then draw',
@@ -977,10 +1002,10 @@ function svgToGcode(svgText, anchorDist, leftLen, rightLen, opts) {
     'G1 Z160 ; overshoot to seat pen 1',
     'G91 ; relative mode',
     'G1 Z-70 ; settle pen 1 up (now at Z90)',
-    'G1 F' + SETTINGS.feed,
+    'G1 F' + drawFeed,
   ];
 
-  var currentL = leftLen, currentR = rightLen;
+  var currentL = runL, currentR = runR;
   // penZRel is relative to the selected-pen rest: 0 = rest/switch-safe, -pd = marking,
   // +penClear = travel (retracted clear of the wall so pen-up moves don't graze/drag a line).
   var penZRel = 0;
@@ -1189,11 +1214,11 @@ function renderPlaceMap() {
   var A = calibMM.anchor, L = calibMM.left, R = calibMM.right, draw = uploadDrawingSizeMM();
   if (!uploadSvgText || !A || !L || !R || !draw) { panel.classList.add('hidden'); return; }
   panel.classList.remove('hidden');
-  var robot = calcPosition(A, L, R);
-  // cap scale so the drawing can't exceed ~95% of the wall width; size the map for that worst case
+  var parkPt = calcPosition(A, L, R);
+  var robot = boardCenterMM(A, L, R);
   var maxScale = Math.max(1.2, Math.min(4, (A * 0.95) / draw.w));
   if (uploadScale > maxScale) uploadScale = maxScale;
-  var mapH = Math.max(robot.y + draw.h * maxScale / 2 + 300, 1600);
+  var mapH = Math.max(Math.max(robot.y, parkPt.y) + draw.h * maxScale / 2 + 300, 1600);
   PW.map = map; PW.A = A; PW.mapH = mapH; PW.robot = robot; PW.draw = draw;
 
   var c = pwClampCenter(robot.x + uploadOffset.x, robot.y + uploadOffset.y);
@@ -1202,16 +1227,17 @@ function renderPlaceMap() {
   map.setAttribute('viewBox', '0 0 ' + A + ' ' + mapH);
   var sw = A / 360;
   var canvasRect = (calibMM.canvasW > 0 && calibMM.canvasH > 0)
-    ? '<rect x="' + (robot.x - calibMM.canvasW / 2) + '" y="' + (robot.y - calibMM.canvasH / 2) + '" width="' + calibMM.canvasW + '" height="' + calibMM.canvasH + '" fill="rgba(47,175,90,0.05)" stroke="#2faf5a" stroke-width="' + (sw * 1.4) + '" stroke-dasharray="' + (sw * 6) + ' ' + (sw * 5) + '"/>'
+    ? '<rect x="' + (robot.x - calibMM.canvasW / 2) + '" y="' + (robot.y - calibMM.canvasH / 2) + '" width="' + calibMM.canvasW + '" height="' + calibMM.canvasH + '" fill="rgba(47,175,90,0.06)" stroke="#2faf5a" stroke-width="' + (sw * 1.4) + '" stroke-dasharray="' + (sw * 6) + ' ' + (sw * 5) + '"/>'
     : '';
   map.innerHTML =
     '<rect x="0" y="0" width="' + A + '" height="' + mapH + '" fill="rgba(255,255,255,0.02)" stroke="#46566b" stroke-width="' + sw + '"/>' +
     canvasRect +
-    '<line x1="0" y1="0" x2="' + robot.x + '" y2="' + robot.y + '" stroke="#6f8fb0" stroke-width="' + sw + '"/>' +
-    '<line x1="' + A + '" y1="0" x2="' + robot.x + '" y2="' + robot.y + '" stroke="#6f8fb0" stroke-width="' + sw + '"/>' +
+    '<line x1="0" y1="0" x2="' + parkPt.x + '" y2="' + parkPt.y + '" stroke="#6f8fb0" stroke-width="' + sw + '"/>' +
+    '<line x1="' + A + '" y1="0" x2="' + parkPt.x + '" y2="' + parkPt.y + '" stroke="#6f8fb0" stroke-width="' + sw + '"/>' +
     '<circle cx="0" cy="0" r="' + (sw * 6) + '" fill="#cfe0f0"/>' +
     '<circle cx="' + A + '" cy="0" r="' + (sw * 6) + '" fill="#cfe0f0"/>' +
-    '<circle cx="' + robot.x + '" cy="' + robot.y + '" r="' + (sw * 7) + '" fill="#46c6f5"/>';
+    '<circle cx="' + parkPt.x + '" cy="' + parkPt.y + '" r="' + (sw * 8) + '" fill="#f59e0b"/>' +
+    '<circle cx="' + robot.x + '" cy="' + robot.y + '" r="' + (sw * 6) + '" fill="#46c6f5"/>';
 
   var box = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
   box.setAttribute('width', draw.w); box.setAttribute('height', draw.h); box.setAttribute('rx', sw * 3);
@@ -1452,8 +1478,12 @@ var ERASE_Y_OFFSET = SETTINGS.eraseOffset;
 uploadBtn.addEventListener('click', async function() {
   if (!currentFile || !uploadedGcode) return;
   if (!confirmSend()) return;
-  var drift = machineHomeDriftMM();
-  if (drift > 10 && !confirm('Heads up: the robot has drifted ~' + Math.round(drift) + ' mm from its calibrated home, so this drawing may land off-position. Tip: "Center on wall" (Calibrate tab) first.\n\nSend anyway?')) return;
+  if (uploadSvgText) {
+    rebuildUploadGcode();
+  } else {
+    var drift = machineHomeDriftMM();
+    if (drift > 10 && !confirm('Heads up: the robot is ~' + Math.round(drift) + ' mm from its Idle / Park home, so raw G-code may land off-position. Tip: click Return to Idle / Park first.\n\nSend anyway?')) return;
+  }
   uploadBtn.disabled = true;
   setProgress(10);
 
@@ -1574,7 +1604,19 @@ var calibMethodName = 'position';
 
 // Units: input fields may be mm or inches; the converter always uses calibMM (mm).
 var calibUnit = 'mm';
-var calibMM = { anchor: 2515, left: 1585, right: 1585, canvasW: 0, canvasH: 0 };   // canvasW/H in mm, 0 = unset
+var calibBoardX = document.getElementById('calib-board-x');
+var calibBoardY = document.getElementById('calib-board-y');
+var calibSeg = document.getElementById('calib-seg'), calibFeed = document.getElementById('calib-feed'), calibSpeedHint = document.getElementById('calib-speed-hint');
+var calibMM = { anchor: 2515, left: 1585, right: 1585, canvasW: 0, canvasH: 0, boardCenterX: 0, boardCenterY: 0, segment: 0, feed: 0 };
+function suggestedSegmentMM(anchor, boardY) {
+  if (!anchor || anchor <= 0) return SETTINGS.segment || 1.5;
+  var drop = (boardY && boardY > 0) ? boardY : anchor * 0.5;
+  var rMin = Math.max(400, Math.min(anchor * 0.55, drop * 1.1));
+  return Math.min(15.0, Math.max(3.0, Math.round(Math.sqrt(8 * rMin * 0.01) * 2) / 2));
+}
+function suggestedFeedMM() { return (SETTINGS && SETTINGS.feed !== SETTINGS_DEFAULT.feed) ? SETTINGS.feed : 1000; }
+function effectiveBoardSegment() { if (calibMM && calibMM.segment > 0) return calibMM.segment; if (calibMM && calibMM.anchor > 0) { var bc = boardCenterMM(calibMM.anchor, calibMM.left, calibMM.right); return suggestedSegmentMM(calibMM.anchor, bc.y); } return SETTINGS.segment || 1.5; }
+function effectiveBoardFeed() { return (calibMM && calibMM.feed > 0) ? calibMM.feed : suggestedFeedMM(); }
 
 // ---- Machine position tracking -------------------------------------------------------------
 // The robot has NO position memory and NO XY home — it only knows where it is by accumulating
@@ -1607,7 +1649,7 @@ function calibFactor() { return calibUnit === 'in' ? 25.4 : 1; }   // field valu
 
 // Rough reachability check: does a maxDim-mm drawing centered at the pen fit the wall?
 function drawingFits(maxDim) {
-  var A = calibMM.anchor, p = calcPosition(A, calibMM.left, calibMM.right), half = (maxDim || 0) / 2, msgs = [];
+  var A = calibMM.anchor, p = boardCenterMM(A, calibMM.left, calibMM.right), half = (maxDim || 0) / 2, msgs = [];
   if (p.y - half < 40) msgs.push('the top reaches above / too near the anchor line');
   if (p.x - half < 20) msgs.push('it extends past the left anchor');
   if (p.x + half > A - 20) msgs.push('it extends past the right anchor');
@@ -1616,7 +1658,7 @@ function drawingFits(maxDim) {
 
 // Largest square (mm) that still fits the reachable area, centered at the pen.
 function maxFitDim() {
-  var A = calibMM.anchor, p = calcPosition(A, calibMM.left, calibMM.right);
+  var A = calibMM.anchor, p = boardCenterMM(A, calibMM.left, calibMM.right);
   var half = Math.min(p.y - 40, p.x - 20, (A - 20) - p.x);
   if (calibMM.canvasW > 0) half = Math.min(half, calibMM.canvasW / 2);
   if (calibMM.canvasH > 0) half = Math.min(half, calibMM.canvasH / 2);
@@ -1656,9 +1698,16 @@ function calibInputs() {
     x = p.x; y = p.y;
   }
   var cwRaw = parseFloat(calibCanvasW.value), chRaw = parseFloat(calibCanvasH.value);
-  var canvasW = (isNaN(cwRaw) || cwRaw <= 0) ? 0 : cwRaw * f;   // mm, 0 = unset
+  var canvasW = (isNaN(cwRaw) || cwRaw <= 0) ? 0 : cwRaw * f;
   var canvasH = (isNaN(chRaw) || chRaw <= 0) ? 0 : chRaw * f;
-  return { ok: true, msg: warn, anchor: anchor, x: x, y: y, L: L, R: R, canvasW: canvasW, canvasH: canvasH };   // all mm
+  var bxRaw = calibBoardX ? parseFloat(calibBoardX.value) : NaN;
+  var byRaw = calibBoardY ? parseFloat(calibBoardY.value) : NaN;
+  var boardCenterX = (isNaN(bxRaw) || bxRaw <= 0) ? 0 : bxRaw * f;
+  var boardCenterY = (isNaN(byRaw) || byRaw <= 0) ? 0 : byRaw * f;
+  var segRaw = calibSeg ? parseFloat(calibSeg.value) : NaN, feedRaw = calibFeed ? parseFloat(calibFeed.value) : NaN;
+  var segment = (isNaN(segRaw) || segRaw <= 0) ? 0 : Math.min(50, Math.max(0.5, segRaw));
+  var feed = (isNaN(feedRaw) || feedRaw <= 0) ? 0 : Math.min(4000, Math.max(100, Math.round(feedRaw)));
+  return { ok: true, msg: warn, anchor: anchor, x: x, y: y, L: L, R: R, canvasW: canvasW, canvasH: canvasH, boardCenterX: boardCenterX, boardCenterY: boardCenterY, segment: segment, feed: feed };
 }
 
 function drawCalibDiagram(anchor, x, y) {
@@ -1674,7 +1723,16 @@ function drawCalibDiagram(anchor, x, y) {
   s += el('line', { x1: rx, y1: top, x2: px, y2: py, stroke: '#60a5fa', 'stroke-width': 1.5 });
   s += el('circle', { cx: lx, cy: top, r: 4, fill: '#e0e0e0' });
   s += el('circle', { cx: rx, cy: top, r: 4, fill: '#e0e0e0' });
-  s += el('circle', { cx: px, cy: py, r: 5, fill: '#4ade80' });
+  if (calibMM && calibMM.canvasW > 0 && calibMM.canvasH > 0) {
+    var bc = boardCenterMM(anchor, calibMM.left, calibMM.right);
+    var bx = m + (bc.x - calibMM.canvasW / 2) * scale;
+    var by = top + (bc.y - calibMM.canvasH / 2) * scale;
+    var bw = calibMM.canvasW * scale;
+    var bh = Math.min(H - 12 - by, calibMM.canvasH * scale);
+    if (bh > 4) s += el('rect', { x: bx, y: by, width: bw, height: bh, fill: 'rgba(47,175,90,0.08)', stroke: '#2faf5a', 'stroke-width': 1.2, 'stroke-dasharray': '4 3' });
+    if (bc.decoupled) s += el('circle', { cx: m + bc.x * scale, cy: Math.min(H - 14, top + bc.y * scale), r: 3.5, fill: '#46c6f5' });
+  }
+  s += el('circle', { cx: px, cy: py, r: 5, fill: '#f59e0b' });
 
   // Measurement guides — label WHAT to measure for each calibration step.
   function dimText(tx, ty, str, anchor) {
@@ -1703,7 +1761,11 @@ function calibRecompute() {
     calibMsg.className = 'calib-msg' + (r.msg ? ' warn' : ' hidden');
     return null;
   }
-  calibMM = { anchor: r.anchor, left: r.L, right: r.R, canvasW: r.canvasW, canvasH: r.canvasH };   // canonical mm for the converter
+  calibMM = { anchor: r.anchor, left: r.L, right: r.R, canvasW: r.canvasW, canvasH: r.canvasH, boardCenterX: r.boardCenterX, boardCenterY: r.boardCenterY, segment: r.segment, feed: r.feed };
+  var sugSeg = suggestedSegmentMM(r.anchor, r.boardCenterY || r.y), sugFeed = suggestedFeedMM();
+  if (calibSeg) calibSeg.placeholder = 'Auto: ' + sugSeg.toFixed(1) + ' mm';
+  if (calibFeed) calibFeed.placeholder = 'Auto: ' + sugFeed + ' mm/min';
+  if (calibSpeedHint) calibSpeedHint.textContent = 'Auto for this wall: ' + sugSeg.toFixed(1) + ' mm segments (<0.01 mm bow) · ' + sugFeed + ' mm/min.';
   if (uploadSvgText) { renderPlaceMap(); rebuildUploadGcode(); }   // keep the place-on-wall map in sync with new calibration
   var f = calibFactor(), u = calibUnit, dp = (u === 'in') ? 2 : 1, dp0 = (u === 'in') ? 1 : 0;
   calibLeft.value = (r.L / f).toFixed(dp);
@@ -1755,7 +1817,7 @@ if (btnCenter) btnCenter.addEventListener('click', async function () {
       var g = 'M17\nG77\nG90\nG1 Z160\nG91\nG1 Z-70\nG1 F1500\nG1 X' + dL.toFixed(3) + ' Y' + (-dR).toFixed(3) + '\nM18\n';
       await streamDrawing(g, { bounds: false });
     }
-    calibMM = { anchor: A, left: tL, right: tR, canvasW: calibMM.canvasW, canvasH: calibMM.canvasH };
+    calibMM = { anchor: A, left: tL, right: tR, canvasW: calibMM.canvasW, canvasH: calibMM.canvasH, boardCenterX: calibMM.boardCenterX, boardCenterY: calibMM.boardCenterY };
     var f = calibFactor(), u = calibUnit, dp = (u === 'in') ? 2 : 1, dp0 = (u === 'in') ? 1 : 0;
     if (calibLeft) calibLeft.value = (tL / f).toFixed(dp);
     if (calibRight) calibRight.value = (tR / f).toFixed(dp);
@@ -1819,7 +1881,7 @@ async function jogMove(dirX, dirY) {   // dirX:+right, dirY:+down (toward floor)
   }
 }
 function jogSetEnabled(on) {
-  ['jog-up', 'jog-down', 'jog-left', 'jog-right'].forEach(function (id) { var b = document.getElementById(id); if (b) b.disabled = !on; });
+  ['jog-up', 'jog-down', 'jog-left', 'jog-right', 'jog-go-park', 'jog-go-center', 'jog-set-park'].forEach(function (id) { var b = document.getElementById(id); if (b) b.disabled = !on; });
 }
 
 if (jogStepsBar) jogStepsBar.addEventListener('click', function (e) {
@@ -1839,7 +1901,7 @@ if (calibUnitBar) calibUnitBar.addEventListener('click', function (e) {
   if (!b || b.dataset.unit === calibUnit) return;
   var oldToNew = (b.dataset.unit === 'in') ? (1 / 25.4) : 25.4;   // mm->in or in->mm
   var dp = b.dataset.unit === 'in' ? 2 : 1;
-  [calibAnchor, calibXoff, calibDrop, calibLeft, calibRight, calibCanvasW, calibCanvasH].forEach(function (inp) {
+  [calibAnchor, calibXoff, calibDrop, calibLeft, calibRight, calibCanvasW, calibCanvasH, calibBoardX, calibBoardY, calibSeg, calibFeed].forEach(function (inp) {
     if (inp && inp.value !== '' && !isNaN(parseFloat(inp.value))) inp.value = (parseFloat(inp.value) * oldToNew).toFixed(dp);
   });
   calibUnit = b.dataset.unit;
@@ -1847,7 +1909,7 @@ if (calibUnitBar) calibUnitBar.addEventListener('click', function (e) {
   calibRecompute();
 });
 
-[calibAnchor, calibXoff, calibDrop, calibLeft, calibRight, calibCanvasW, calibCanvasH].forEach(function (inp) {
+[calibAnchor, calibXoff, calibDrop, calibLeft, calibRight, calibCanvasW, calibCanvasH, calibBoardX, calibBoardY].forEach(function (inp) {
   if (inp) inp.addEventListener('input', calibRecompute);
 });
 
@@ -1868,7 +1930,7 @@ calibSaveBtn.addEventListener('click', function () {
   var name = (calibWallName.value || '').trim();
   if (!name) { showToast('Enter a wall name to save', 'error'); return; }
   var w = loadWalls();
-  w[name] = { anchor: r.anchor, left: +r.L.toFixed(1), right: +r.R.toFixed(1), canvasW: r.canvasW, canvasH: r.canvasH };
+  w[name] = { anchor: r.anchor, left: +r.L.toFixed(1), right: +r.R.toFixed(1), canvasW: r.canvasW, canvasH: r.canvasH, boardCenterX: r.boardCenterX, boardCenterY: r.boardCenterY, segment: r.segment, feed: r.feed };
   localStorage.setItem('scribit_walls', JSON.stringify(w));
   refreshWalls();
   calibWallSelect.value = name;
@@ -1885,8 +1947,15 @@ calibWallLoad.addEventListener('click', function () {
   setCalibMethod('strings');
   calibLeft.value = (w.left / f).toFixed(dp);
   calibRight.value = (w.right / f).toFixed(dp);
+  var lp = calcPosition(w.anchor, w.left, w.right), dp0 = calibUnit === 'in' ? 1 : 0;
+  if (calibXoff) calibXoff.value = (lp.x / f).toFixed(dp0);
+  if (calibDrop) calibDrop.value = (lp.y / f).toFixed(dp0);
   calibCanvasW.value = w.canvasW ? (w.canvasW / f).toFixed(dp) : '';
   calibCanvasH.value = w.canvasH ? (w.canvasH / f).toFixed(dp) : '';
+  if (calibBoardX) calibBoardX.value = w.boardCenterX ? (w.boardCenterX / f).toFixed(dp) : '';
+  if (calibBoardY) calibBoardY.value = w.boardCenterY ? (w.boardCenterY / f).toFixed(dp) : '';
+  if (calibSeg) calibSeg.value = w.segment ? String(w.segment) : '';
+  if (calibFeed) calibFeed.value = w.feed ? String(w.feed) : '';
   calibWallName.value = name;
   calibRecompute();
   showToast('Loaded "' + name + '"', 'success');
@@ -1906,7 +1975,7 @@ calibWallDelete.addEventListener('click', function () {
 calibApplyBtn.addEventListener('click', function () {
   var r = calibRecompute();
   if (!r) { showToast('Fix the calibration values first', 'error'); return; }
-  localStorage.setItem('scribit_last_calib', JSON.stringify({ anchor: r.anchor, left: +r.L.toFixed(1), right: +r.R.toFixed(1), canvasW: r.canvasW, canvasH: r.canvasH }));
+  localStorage.setItem('scribit_last_calib', JSON.stringify({ anchor: r.anchor, left: +r.L.toFixed(1), right: +r.R.toFixed(1), canvasW: r.canvasW, canvasH: r.canvasH, boardCenterX: r.boardCenterX, boardCenterY: r.boardCenterY, segment: r.segment, feed: r.feed }));
   setMachinePos(r.L, r.R);   // applying calibration declares the robot is AT this position now
   showToast('Calibration applied: anchor ' + r.anchor.toFixed(0) + ', L ' + r.L.toFixed(0) + ', R ' + r.R.toFixed(0), 'success');
 });
@@ -1921,6 +1990,10 @@ calibApplyBtn.addEventListener('click', function () {
       calibRight.value = last.right;
       if (last.canvasW) calibCanvasW.value = last.canvasW;
       if (last.canvasH) calibCanvasH.value = last.canvasH;
+      if (calibBoardX && last.boardCenterX) calibBoardX.value = last.boardCenterX;
+      if (calibBoardY && last.boardCenterY) calibBoardY.value = last.boardCenterY;
+      if (calibSeg) calibSeg.value = last.segment ? String(last.segment) : '';
+      if (calibFeed) calibFeed.value = last.feed ? String(last.feed) : '';
       setCalibMethod('strings');
       return;
     }
@@ -3472,5 +3545,72 @@ function buildDiagnosticReport(userText) {
     document.body.appendChild(a); a.click(); document.body.removeChild(a);
     setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
     showToast('Diagnostic report downloaded', 'success');
+  });
+})();
+// Decoupled Idle/Park, Board Center, Set Current Pos as Idle Park & Retract Pen Up actions
+(function () {
+  async function retractPenToNormal() {
+    if (streamActive) { showToast('Stop the current draw first before homing the pen', 'error'); return; }
+    try {
+      await streamDrawing('M17\nG77\nG90\nG1 Z160 F600\nG91\nG1 Z-70 F600\nM18\n', { bounds: false });
+      showToast('Pen retracted to normal UP position', 'success');
+    } catch (e) { showToast('Pen retract failed: ' + e.message, 'error'); }
+  }
+  async function travelPenUpTo(targetL, targetR, label) {
+    if (streamActive) { showToast('Busy — wait for the current move', 'error'); return; }
+    if (!calibMM || !calibMM.anchor || !targetL || !targetR) { showToast('Apply a wall calibration first', 'error'); return; }
+    var cur = jogCurrent();
+    if (!cur) { showToast('Robot position unknown — Apply calibration first', 'error'); return; }
+    if (Math.abs(targetL - cur.L) <= 2 && Math.abs(targetR - cur.R) <= 2) { showToast('Robot is already at ' + label, 'success'); return; }
+    var p0 = calcPosition(calibMM.anchor, cur.L, cur.R), p1 = calcPosition(calibMM.anchor, targetL, targetR);
+    var nSeg = Math.max(1, Math.ceil(Math.hypot(p1.x - p0.x, p1.y - p0.y) / 150));
+    var lines = ['M17', 'G77', 'G90', 'G1 Z160 F600', 'G91', 'G1 Z-70 F600', 'G1 Z12 F600', 'G1 F1000'];
+    var runL = cur.L, runR = cur.R;
+    for (var s = 1; s <= nSeg; s++) {
+      var t = s / nSeg;
+      var sl = (s === nSeg) ? [targetL, targetR] : calcStringLengths(calibMM.anchor, p0.x + (p1.x - p0.x) * t, p0.y + (p1.y - p0.y) * t);
+      lines.push('G1 X' + (sl[0] - runL).toFixed(3) + ' Y' + (-(sl[1] - runR)).toFixed(3));
+      runL = sl[0]; runR = sl[1];
+    }
+    lines.push('M18');
+    jogSetEnabled(false);
+    try { await streamDrawing(lines.join('\n') + '\n', { bounds: false }); showToast('Moving pen-up to ' + label + '…', 'success'); }
+    catch (e) { showToast('Move to ' + label + ' failed: ' + e.message, 'error'); }
+    finally {
+      var wd = setInterval(function () { if (!streamActive) { clearInterval(wd); jogSetEnabled(true); updateJogPos(); } }, 250);
+      setTimeout(function () { clearInterval(wd); jogSetEnabled(true); updateJogPos(); }, 90000);
+    }
+  }
+  function bind(id, fn) { var b = document.getElementById(id); if (b) b.addEventListener('click', fn); }
+  bind('jog-go-park', function () { travelPenUpTo(calibMM.left, calibMM.right, 'Idle / Park corner'); });
+  bind('btn-ctrl-park', function () { travelPenUpTo(calibMM.left, calibMM.right, 'Idle / Park corner'); });
+  bind('jog-go-center', function () { var bc = boardCenterMM(calibMM.anchor, calibMM.left, calibMM.right), sl = calcStringLengths(calibMM.anchor, bc.x, bc.y); travelPenUpTo(sl[0], sl[1], 'Whiteboard Center'); });
+  bind('btn-pen-normal', retractPenToNormal);
+  bind('ab-pen-home', retractPenToNormal);
+  bind('jog-set-park', function () {
+    var cur = jogCurrent();
+    if (!cur || !calibMM || !calibMM.anchor) { showToast('Apply a wall calibration first', 'error'); return; }
+    var p = calcPosition(calibMM.anchor, cur.L, cur.R), f = calibFactor(), dp = calibUnit === 'in' ? 2 : 1, dp0 = calibUnit === 'in' ? 1 : 0;
+    if (calibLeft) calibLeft.value = (cur.L / f).toFixed(dp);
+    if (calibRight) calibRight.value = (cur.R / f).toFixed(dp);
+    if (calibXoff) calibXoff.value = (p.x / f).toFixed(dp0);
+    if (calibDrop) calibDrop.value = (p.y / f).toFixed(dp0);
+    var r = calibRecompute(); if (!r) return;
+    var payload = { anchor: r.anchor, left: +r.L.toFixed(1), right: +r.R.toFixed(1), canvasW: r.canvasW, canvasH: r.canvasH, boardCenterX: r.boardCenterX, boardCenterY: r.boardCenterY };
+    localStorage.setItem('scribit_last_calib', JSON.stringify(payload));
+    setMachinePos(r.L, r.R); updateJogPos();
+    var wn = (calibWallName && calibWallName.value.trim()) || (calibWallSelect && calibWallSelect.value.trim()) || '';
+    if (wn) { var w = loadWalls(); w[wn] = payload; localStorage.setItem('scribit_walls', JSON.stringify(w)); refreshWalls(); if (calibWallSelect) calibWallSelect.value = wn; showToast('Saved new Idle / Park to "' + wn + '"', 'success'); }
+    else showToast('Updated Idle / Park home to current position', 'success');
+  });
+})();
+
+(function () {
+  var b = document.getElementById('calib-use-suggested');
+  if (b) b.addEventListener('click', function () {
+    if (calibSeg) calibSeg.value = '';
+    if (calibFeed) calibFeed.value = '';
+    calibRecompute();
+    showToast('Using wall Auto suggestion (' + effectiveBoardSegment().toFixed(1) + ' mm · ' + effectiveBoardFeed() + ' mm/min)', 'success');
   });
 })();

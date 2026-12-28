@@ -960,3 +960,6 @@ input[type="range"]::-moz-range-thumb {
   resize: vertical;
 }
 .diag-desc:focus { outline: none; border-color: var(--accent); }
+
+.jog-park-actions, .ctrl-park-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.jog-park-actions .btn, .ctrl-park-actions .btn { flex: 1 1 150px; font-size: 0.85rem; }
