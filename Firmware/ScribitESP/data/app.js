@@ -3116,6 +3116,59 @@ setInterval(pollStatus, 3000);
   function aInterCircles() { var p = []; for (var k = 0; k < 9; k++) { var a = k / 9 * 2 * Math.PI; p.push(circ(CX + 40 * Math.cos(a), CY + 40 * Math.sin(a), 70)); } return p; }
   function aFlow(seed) { return function () { var rng = mul32(seed), p = []; for (var i = 0; i < 26; i++) { var x = 20 + rng() * 260, y = 20 + rng() * 260, poly = [[x, y]]; for (var s = 0; s < 44; s++) { var ang = Math.sin(x * 0.02) * Math.cos(y * 0.02) * Math.PI * 2; x += Math.cos(ang) * 6; y += Math.sin(ang) * 6; if (x < 10 || x > 290 || y < 10 || y > 290) break; poly.push([x, y]); } if (poly.length > 2) p.push(poly); } return p; }; }
 
+  // --- Multi-color Holiday (Xmas) ---
+  function S(pts, role) { return { pts: pts, role: role }; }
+  function hXmasTreeColor() {
+    var p = [];
+    p.push(S([[150, 52], [112, 118], [134, 118], [94, 178], [122, 178], [76, 238], [224, 238], [178, 178], [206, 178], [166, 118], [188, 118], [150, 52]], 'green'));
+    p.push(S(arc(150, 92, 42, Math.PI * 0.22, Math.PI * 0.78, 18), 'red'));
+    p.push(S(arc(150, 146, 58, Math.PI * 0.20, Math.PI * 0.80, 22), 'red'));
+    p.push(S(arc(150, 198, 72, Math.PI * 0.18, Math.PI * 0.82, 24), 'red'));
+    [[132, 108], [168, 110], [118, 162], [152, 152], [182, 164], [104, 218], [140, 208], [174, 212], [198, 222]].forEach(function (o) { p.push(S(circ(o[0], o[1], 7, 16), 'red')); });
+    p.push(S(starP(150, 40, 16, 5, 2), 'blue'));
+    p.push(S([[136, 238], [136, 272], [164, 272], [164, 238]], 'black'));
+    return p;
+  }
+  function hCandyCane() {
+    var p = [], outer = arc(156, 102, 54, Math.PI, 2 * Math.PI, 28);
+    outer.push([210, 130], [182, 130]);
+    var inner = arc(156, 102, 26, 2 * Math.PI, Math.PI, 24); inner.push([130, 262]);
+    p.push(S(outer.concat(inner, arc(116, 262, 14, 0, Math.PI, 14), [[102, 102]]), 'red'));
+    for (var y = 122; y <= 248; y += 26) p.push(S([[102, y], [130, y - 14]], 'red'));
+    p.push(S([[116, 62], [136, 84]], 'red'), S([[158, 48], [158, 76]], 'red'), S([[196, 68], [176, 88]], 'red'));
+    p.push(S(petalLoop(116, 162, -Math.PI * 0.82, 46, 16), 'green'), S(petalLoop(116, 162, -Math.PI * 0.18, 46, 16), 'green'));
+    p.push(S([[116, 162], [96, 202]], 'green'), S([[116, 162], [138, 200]], 'green'), S(circ(116, 162, 7, 14), 'red'));
+    return p;
+  }
+  function hGiftBox() {
+    var p = [S([[72, 128], [228, 128], [228, 258], [72, 258], [72, 128]], 'green'), S([[62, 102], [238, 102], [238, 128], [62, 128], [62, 102]], 'green')];
+    p.push(S([[136, 102], [136, 258]], 'red'), S([[164, 102], [164, 258]], 'red'), S([[72, 180], [228, 180]], 'red'), S([[72, 206], [228, 206]], 'red'));
+    p.push(S(petalLoop(150, 100, -Math.PI * 0.78, 56, 22), 'red'), S(petalLoop(150, 100, -Math.PI * 0.22, 56, 22), 'red'), S(circ(150, 100, 9, 16), 'red'));
+    return p;
+  }
+  function hWreath() {
+    var p = [S(circ(CX, CY, 92, 64), 'green'), S(circ(CX, CY, 60, 48), 'green')];
+    for (var i = 0; i < 16; i++) { var a = i / 16 * 2 * Math.PI; p.push(S(petalLoop(CX + 76 * Math.cos(a), CY + 76 * Math.sin(a), a + 0.55, 28, 9), 'green')); }
+    p.push(S(petalLoop(150, 232, Math.PI * 0.85, 44, 16), 'red'), S(petalLoop(150, 232, Math.PI * 0.15, 44, 16), 'red'), S([[144, 238], [130, 276]], 'red'), S([[156, 238], [170, 276]], 'red'));
+    for (var b = 0; b < 8; b++) { var ba = (b + 0.5) / 8 * 2 * Math.PI; p.push(S(circ(CX + 76 * Math.cos(ba), CY + 76 * Math.sin(ba), 5, 12), 'red')); }
+    return p;
+  }
+  function hSnowman() {
+    var p = [S(circ(150, 224, 54, 48), 'blue'), S(circ(150, 148, 38, 40), 'blue'), S(circ(150, 92, 26, 36), 'blue')];
+    p.push(S([[116, 68], [184, 68]], 'black'), S([[128, 68], [128, 34], [172, 34], [172, 68]], 'black'));
+    p.push(S(circ(140, 86, 3.5, 10), 'black'), S(circ(160, 86, 3.5, 10), 'black'), S(circ(150, 142, 4, 10), 'black'), S(circ(150, 162, 4, 10), 'black'), S(circ(150, 206, 4, 10), 'black'));
+    p.push(S([[112, 146], [70, 122]], 'black'), S([[188, 146], [230, 122]], 'black'));
+    p.push(S([[150, 94], [176, 98], [150, 102]], 'red'), S([[126, 114], [174, 114], [174, 126], [126, 126], [126, 114]], 'red'), S([[162, 126], [168, 166], [180, 164], [174, 126]], 'red'));
+    return p;
+  }
+  function hStocking() {
+    var p = [S([[112, 44], [204, 44], [204, 86], [112, 86], [112, 44]], 'green'), S([[186, 44], [198, 28], [204, 44]], 'green')];
+    var boot = [[120, 86], [120, 178], [86, 206]].concat(arc(104, 228, 30, Math.PI * 0.72, Math.PI * 0.15, 20));
+    boot.push([192, 232], [196, 188], [196, 86]);
+    p.push(S(boot, 'red'), S([[120, 134], [196, 134]], 'green'), S([[120, 148], [196, 148]], 'green'), S(starP(158, 112, 12, 5, 2), 'green'));
+    return p;
+  }
+
   // --- Holiday ---
   function hSnowflake() { var p = []; for (var k = 0; k < 6; k++) { var a = k * Math.PI / 3, c = Math.cos(a), s = Math.sin(a); var R = function (x, y) { return [CX + x * c - y * s, CY + x * s + y * c]; }; p.push([R(0, 0), R(0, -130)]); for (var b = 40; b <= 110; b += 24) { p.push([R(0, -b), R(22, -b - 18)]); p.push([R(0, -b), R(-22, -b - 18)]); } } return p; }
   function hTree() { var p = []; p.push([[150, 40], [110, 120], [150, 120], [100, 180], [150, 180], [90, 240], [210, 240], [150, 180], [200, 180], [150, 120], [190, 120], [150, 40]]); p.push([[140, 240], [140, 270], [160, 270], [160, 240]]); p.push(starP(150, 38, 12, 5, 2)); return p; }
@@ -3153,34 +3206,80 @@ setInterval(pollStatus, 3000);
     { name: 'Landscape', items: [{ name: 'Mountains', gen: lMountains(7) }, { name: 'Hills + sun', gen: lHills }, { name: 'Ocean waves', gen: lWaves }, { name: 'Forest', gen: lForest }] },
     { name: 'Patterns', items: [{ name: 'Hearts', gen: pHearts }, { name: 'Stars', gen: pStars }, { name: 'Checker', gen: pChecker }, { name: 'Floral', gen: pFloral }, { name: 'Triangles', gen: pTriangles }, { name: 'Scallops', gen: pScallops }, { name: 'Waves', gen: lWaves }, { name: 'Bricks', gen: pBricks }] },
     { name: 'Abstract', items: [{ name: 'Lissajous', gen: aLissajous(3, 2, Math.PI / 2) }, { name: 'Lissajous II', gen: aLissajous(5, 4, Math.PI / 3) }, { name: 'Harmonograph', gen: aHarmono(11) }, { name: 'Harmonograph II', gen: aHarmono(29) }, { name: 'Interlocking', gen: aInterCircles }, { name: 'Flow field', gen: aFlow(5) }, { name: 'Phyllotaxis', gen: aPhyllo }] },
-    { name: 'Holiday', items: [{ name: 'Snowflake', gen: hSnowflake }, { name: 'Xmas tree', gen: hTree }, { name: 'Heart', gen: hHeart }, { name: 'Pumpkin', gen: hPumpkin }] },
+    { name: 'Holiday', items: [
+      { name: 'Festive tree', multi: true, gen: hXmasTreeColor },
+      { name: 'Candy cane', multi: true, gen: hCandyCane },
+      { name: 'Gift box', multi: true, gen: hGiftBox },
+      { name: 'Xmas wreath', multi: true, gen: hWreath },
+      { name: 'Snowman', multi: true, gen: hSnowman },
+      { name: 'Stocking', multi: true, gen: hStocking },
+      { name: 'Snowflake', gen: hSnowflake },
+      { name: 'Xmas tree', gen: hTree },
+      { name: 'Heart', gen: hHeart },
+      { name: 'Pumpkin', gen: hPumpkin }
+    ] },
     { name: 'Kids', items: [{ name: 'Balloon', gen: kBalloon }, { name: 'Rocket', gen: kRocket }, { name: 'Clouds + stars', gen: kCloud }, { name: 'Fish', gen: kFish }, { name: 'Whale', gen: kWhale }, { name: 'Rainbow', gen: kRainbow }] },
     { name: 'Animals', items: [{ name: 'Butterfly', gen: anButterfly }, { name: 'Cat', gen: anCat }, { name: 'Bird', gen: anBird }, { name: 'Fish', gen: kFish }, { name: 'Whale', gen: kWhale }, { name: 'Snail', gen: anSnail }, { name: 'Dragonfly', gen: anDragonfly }, { name: 'Paw print', gen: anPaw }] },
   ];
 
-  function drawPolys(c, polys, col) {
-    var cc = c.getContext('2d'), W = c.width, H = c.height, m = 6, sc = Math.min((W - 2 * m) / D, (H - 2 * m) / D), ox = (W - D * sc) / 2, oy = (H - D * sc) / 2;
-    cc.clearRect(0, 0, W, H); cc.strokeStyle = col; cc.lineWidth = 1; cc.lineJoin = 'round'; cc.lineCap = 'round';
-    polys.forEach(function (poly) { cc.beginPath(); poly.forEach(function (pt, i) { var x = ox + pt[0] * sc, y = oy + pt[1] * sc; if (i === 0) cc.moveTo(x, y); else cc.lineTo(x, y); }); cc.stroke(); });
+  function slotForRole(role) {
+    if (!role) return 1;
+    var key = String(role).toLowerCase();
+    for (var i = 0; i < PEN_RACK.length; i++) if ((PEN_RACK[i].label || '').toLowerCase().indexOf(key) >= 0) return i + 1;
+    var bestIdx = -1, bestScore = -1e9;
+    for (var j = 0; j < PEN_RACK.length; j++) {
+      var rgb = parseCssColor(PEN_RACK[j].color) || [0, 0, 0], r = rgb[0], g = rgb[1], b = rgb[2];
+      var sc = key === 'green' ? (g - Math.max(r, b)) : (key === 'red' ? (r - Math.max(g, b)) : (key === 'blue' ? (b - Math.max(r, g)) : -(r + g + b)));
+      if (sc > bestScore) { bestScore = sc; bestIdx = j; }
+    }
+    return bestIdx >= 0 ? (bestIdx + 1) : (key === 'red' ? 2 : (key === 'blue' ? 3 : (key === 'green' ? 4 : 1)));
+  }
+  function normPolys(raw) { return (raw || []).map(function (el) { return (el && !Array.isArray(el) && Array.isArray(el.pts)) ? { pts: el.pts, role: el.role || null, pen: el.pen || null } : { pts: el, role: null, pen: null }; }); }
+  function resolveStrokeSlot(st, mode) { if (mode !== 'multi') return parseInt(mode, 10) || 1; return st.pen || (st.role ? slotForRole(st.role) : 1); }
+  var pickSel = pick.el.querySelector('select');
+  function ensureMultiOption(showMulti) {
+    if (!pickSel) return;
+    var opt = pickSel.querySelector('option[value="multi"]');
+    if (showMulti && !opt) { opt = document.createElement('option'); opt.value = 'multi'; opt.textContent = '★ Multi-color (auto)'; pickSel.insertBefore(opt, pickSel.firstChild); }
+    else if (!showMulti && opt) { if (pickSel.value === 'multi') pickSel.value = '1'; opt.remove(); }
+  }
+  document.addEventListener('pens-changed', function () { if (current && current.multi) ensureMultiOption(true); });
+  function galleryPenMode() { return (pickSel && pickSel.value) || '1'; }
+  function drawPolys(c, rawPolys, defaultCol, mode) {
+    var items = normPolys(rawPolys), cc = c.getContext('2d'), W = c.width, H = c.height, m = 6, sc = Math.min((W - 2 * m) / D, (H - 2 * m) / D), ox = (W - D * sc) / 2, oy = (H - D * sc) / 2;
+    cc.clearRect(0, 0, W, H); cc.lineWidth = (W > 140 ? 1.6 : 1.1); cc.lineJoin = 'round'; cc.lineCap = 'round';
+    items.forEach(function (st) {
+      cc.strokeStyle = (mode === 'multi' && (st.role || st.pen)) ? penColor(resolveStrokeSlot(st, 'multi')) : defaultCol;
+      cc.beginPath(); st.pts.forEach(function (pt, i) { var x = ox + pt[0] * sc, y = oy + pt[1] * sc; if (i === 0) cc.moveTo(x, y); else cc.lineTo(x, y); }); cc.stroke();
+    });
   }
   function draw() {
     if (!current) return;
-    drawPolys(canvas, current.polys, penColor(pick.slot()));
-    info.innerHTML = 'Design: <b>' + current.name + '</b><br>Strokes: <b>' + current.polys.length + '</b><br>Size: <b>' + (parseFloat(sizeInput.value) || 300).toFixed(0) + '</b> mm';
+    var mode = galleryPenMode(), fallbackCol = penColor(mode === 'multi' ? 1 : (parseInt(mode, 10) || 1));
+    drawPolys(canvas, current.polys, fallbackCol, mode);
+    var used = {}; current.polys.forEach(function (st) { used[resolveStrokeSlot(st, mode)] = 1; });
+    var nCol = Object.keys(used).length;
+    info.innerHTML = 'Design: <b>' + current.name + '</b>' + (nCol > 1 ? ' · <b>' + nCol + ' colors</b>' : '') + '<br>Strokes: <b>' + current.polys.length + '</b><br>Size: <b>' + (parseFloat(sizeInput.value) || 300).toFixed(0) + '</b> mm';
   }
   function select(item, card) {
-    try { current = { name: item.name, polys: item.gen() }; }
+    try { current = { name: item.name, multi: !!item.multi, polys: normPolys(item.gen()) }; }
     catch (e) { showToast('Could not generate ' + item.name, 'error'); return; }
+    ensureMultiOption(current.multi);
+    if (pickSel) pickSel.value = current.multi ? 'multi' : (pickSel.value === 'multi' ? '1' : pickSel.value);
     Array.prototype.forEach.call(grid.children, function (c) { c.classList.toggle('active', c === card); });
     detail.classList.remove('hidden'); draw();
   }
   function toSVG() {
-    var size = parseFloat(sizeInput.value) || 300, sc = size / D, col = penColor(pick.slot());
+    var size = parseFloat(sizeInput.value) || 300, sc = size / D, mode = galleryPenMode();
     var s = '<svg xmlns="http://www.w3.org/2000/svg" width="' + size + '" height="' + size + '">';
-    current.polys.forEach(function (poly) { s += '<path d="M ' + poly.map(function (pt) { return (pt[0] * sc).toFixed(2) + ' ' + (pt[1] * sc).toFixed(2); }).join(' L ') + '" stroke="' + col + '" fill="none"/>'; });
+    current.polys.forEach(function (st) { s += '<path d="M ' + st.pts.map(function (pt) { return (pt[0] * sc).toFixed(2) + ' ' + (pt[1] * sc).toFixed(2); }).join(' L ') + '" stroke="' + penColor(resolveStrokeSlot(st, mode)) + '" fill="none"/>'; });
     return s + '</svg>';
   }
-  function toGcode() { var slot = pick.slot(), cmap = {}; cmap[penColor(slot)] = slot; return svgToGcode(toSVG(), calibMM.anchor, calibMM.left, calibMM.right, { yOffset: eraseToggle.checked ? ERASE_Y_OFFSET : 0, penDir: penDir(), colorMap: cmap }); }
+  function toGcode() {
+    var mode = galleryPenMode(), po = {};
+    current.polys.forEach(function (st, idx) { po[idx] = resolveStrokeSlot(st, mode); });
+    return svgToGcode(toSVG(), calibMM.anchor, calibMM.left, calibMM.right, { yOffset: eraseToggle.checked ? ERASE_Y_OFFSET : 0, penDir: penDir(), penOverride: po });
+  }
 
   var catBar = document.getElementById('gallery-cats');
   function showCategory(cat) {
@@ -3188,7 +3287,7 @@ setInterval(pollStatus, 3000);
     cat.items.forEach(function (item) {
       var card = document.createElement('button'); card.type = 'button'; card.className = 'gallery-card';
       var thumb = document.createElement('canvas'); thumb.width = 110; thumb.height = 110; thumb.className = 'gallery-thumb';
-      try { drawPolys(thumb, item.gen(), '#46c6f5'); } catch (e) {}
+      try { drawPolys(thumb, item.gen(), '#46c6f5', item.multi ? 'multi' : '1'); } catch (e) {}
       var nm = document.createElement('span'); nm.className = 'gallery-name'; nm.textContent = item.name;
       card.appendChild(thumb); card.appendChild(nm);
       card.addEventListener('click', function () { select(item, card); });
