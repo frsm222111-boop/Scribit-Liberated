@@ -1813,7 +1813,7 @@ if (btnCenter) btnCenter.addEventListener('click', async function () {
 // ---- Manual move / jog D-pad -----------------------------------------------------------------
 // True cardinal jog: convert the tracked position to (x,y), step it in mm, convert back to string
 // lengths, and stream the relative move with the pen UP. _runStream() auto-advances MACHINE_POS.
-var JOG = { stepMM: 152.4, feed: 1500 };   // default 6", F1500
+var JOG = { stepMM: 152.4, feed: 1000 };   // default 6", F1000
 var jogStepsBar = document.getElementById('jog-steps');
 var jogPosEl = document.getElementById('jog-pos');
 
@@ -1838,14 +1838,26 @@ async function jogMove(dirX, dirY) {   // dirX:+right, dirY:+down (toward floor)
   if (!cur) { showToast('No position yet — calibrate or center first', 'error'); return; }
   var A = calibMM.anchor, p = calcPosition(A, cur.L, cur.R);
   var nx = p.x + dirX * JOG.stepMM, ny = p.y + dirY * JOG.stepMM;
-  var bad = [];
-  if (ny < 40) bad.push('too near the anchor line');
-  if (nx < 15) bad.push('past the left anchor');
-  if (nx > A - 15) bad.push('past the right anchor');
-  if (bad.length) { showToast("Can't move there: " + bad.join(', '), 'error'); return; }
-  var sl = calcStringLengths(A, nx, ny);
-  var dL = sl[0] - cur.L, dR = sl[1] - cur.R;
-  var g = 'M17\nG91\nG1 F' + JOG.feed + '\nG1 X' + dL.toFixed(3) + ' Y' + (-dR).toFixed(3) + '\nM18\n';
+  var ovEl = document.getElementById('jog-override-bounds');
+  if (!(ovEl && ovEl.checked)) {
+    var bad = [];
+    if (ny < 40) bad.push('too near the anchor line');
+    if (nx < 15) bad.push('past the left anchor');
+    if (nx > A - 15) bad.push('past the right anchor');
+    if (bad.length) { showToast("Can't move there: " + bad.join(', ') + ' (enable Override jog bounds to force)', 'error'); return; }
+  }
+  var dist = Math.hypot(nx - p.x, ny - p.y);
+  var nSeg = Math.max(1, Math.ceil(dist / 150));
+  var jLines = ['M17', 'G91', 'G1 F' + JOG.feed];
+  var rL = cur.L, rR = cur.R;
+  for (var js_i = 1; js_i <= nSeg; js_i++) {
+    var jt = js_i / nSeg;
+    var jsl = calcStringLengths(A, p.x + (nx - p.x) * jt, p.y + (ny - p.y) * jt);
+    jLines.push('G1 X' + (jsl[0] - rL).toFixed(3) + ' Y' + (-(jsl[1] - rR)).toFixed(3));
+    rL = jsl[0]; rR = jsl[1];
+  }
+  jLines.push('M18');
+  var g = jLines.join('\n') + '\n';
   jogSetEnabled(false);
   try {
     await streamDrawing(g, { bounds: false });   // MACHINE_POS auto-updates on stream completion
@@ -1859,7 +1871,7 @@ async function jogMove(dirX, dirY) {   // dirX:+right, dirY:+down (toward floor)
   }
 }
 function jogSetEnabled(on) {
-  ['jog-up', 'jog-down', 'jog-left', 'jog-right'].forEach(function (id) { var b = document.getElementById(id); if (b) b.disabled = !on; });
+  ['jog-up', 'jog-down', 'jog-left', 'jog-right', 'jog-motors-off'].forEach(function (id) { var b = document.getElementById(id); if (b) b.disabled = !on; });
 }
 
 if (jogStepsBar) jogStepsBar.addEventListener('click', function (e) {
@@ -1948,6 +1960,7 @@ calibApplyBtn.addEventListener('click', function () {
   if (!r) { showToast('Fix the calibration values first', 'error'); return; }
   localStorage.setItem('scribit_last_calib', JSON.stringify({ anchor: r.anchor, left: +r.L.toFixed(1), right: +r.R.toFixed(1), canvasW: r.canvasW, canvasH: r.canvasH }));
   setMachinePos(r.L, r.R);   // applying calibration declares the robot is AT this position now
+  var ovCb = document.getElementById('jog-override-bounds'); if (ovCb) ovCb.checked = false;
   showToast('Calibration applied: anchor ' + r.anchor.toFixed(0) + ', L ' + r.L.toFixed(0) + ', R ' + r.R.toFixed(0), 'success');
 });
 
@@ -3547,5 +3560,16 @@ function buildDiagnosticReport(userText) {
     document.body.appendChild(a); a.click(); document.body.removeChild(a);
     setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
     showToast('Diagnostic report downloaded', 'success');
+  });
+})();
+(function () {
+  var b = document.getElementById('jog-motors-off');
+  if (!b) return;
+  b.addEventListener('click', async function () {
+    if (streamActive) { showToast('Stop the active draw before releasing motors', 'error'); return; }
+    try {
+      await apiPost('/gcode', 'M18', true);
+      showToast('Motors released (M18) — support robot, position by hand, then click Apply', 'success');
+    } catch (e) { showToast('Release motors failed: ' + e.message, 'error'); }
   });
 })();
