@@ -54,6 +54,9 @@ COPY ExtraFile/8MB_spiffs.csv ${ARDUINO15_DIR}/packages/briki/hardware/mbc-wb/2.
 RUN test -f ${ARDUINO15_DIR}/packages/briki/hardware/mbc-wb/2.0.0/cores/samd21/SERCOM.cpp
 COPY ExtraFile/SERCOM.cpp ${ARDUINO15_DIR}/packages/briki/hardware/mbc-wb/2.0.0/cores/samd21/
 
+RUN test -f ${ARDUINO15_DIR}/packages/briki/hardware/mbc-wb/2.0.0/cores/esp32/main.cpp
+COPY --chown=ubuntu:ubuntu ExtraFile/main.cpp ${ARDUINO15_DIR}/packages/briki/hardware/mbc-wb/2.0.0/cores/esp32/
+
 # Set working directory
 WORKDIR /workspace
 

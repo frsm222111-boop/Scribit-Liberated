@@ -12,7 +12,7 @@ const unsigned long SAMD_SERIAL_BAUDRATE = 115200; //Baudrate of the samd serial
 const uint8_t SI_SM_SENT_LINE_BUFFER_LEN = 10;    //Number of sent line to save to fast resend
 const uint8_t SI_SM_EXTRA_LINE_BUFFER_LEN = 5;      //Maximum number of extra line (Command not in stream)
 
-const uint32_t SI_BUTTON_RESET_TIME_MS = 2000; //Time the button needs to be pressed to reset config
+const uint32_t SI_BUTTON_RESET_TIME_MS = 5000; //Time the button needs to be pressed to reset config (5s)
 
 const char SI_AP_SSID[] = "ScribIt-%.2x%.2x%.2x"; //SSID wi-fi
 const char SI_AP_PASSWORD[] = "Scribit2019";     //Password wi-fi

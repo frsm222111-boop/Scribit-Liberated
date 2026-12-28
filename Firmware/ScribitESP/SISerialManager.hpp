@@ -81,32 +81,32 @@ private:
            strstr(line, "G1 Z193") != nullptr  ||
            strstr(line, "G1 Z265") != nullptr))
         {
-            sprintf(l_actualSentLine, "%s", "G101");
+            strlcpy(l_actualSentLine, "G101", sizeof(l_actualSentLine));
         }
         else if(!m_smartCylinder && strstr(line, "G77") != nullptr)
         {
-            sprintf(l_actualSentLine, "%s", "G");
+            strlcpy(l_actualSentLine, "G", sizeof(l_actualSentLine));
         }
         else
         {
-            sprintf(l_actualSentLine, "%s", line);
+            strlcpy(l_actualSentLine, line, sizeof(l_actualSentLine));
         }
 
         char buffer[SI_MAX_GCODE_LINE_LEN];
 
-        //Write in buffer first part
-        sprintf(buffer, "N%d %s", m_lineNumber, l_actualSentLine);
+        //Write in buffer first part (bounded to prevent stack overflow)
+        snprintf(buffer, sizeof(buffer) - 6, "N%lu %s", (unsigned long)m_lineNumber, l_actualSentLine);
 
         //Evaluate checksum
         uint8_t cs = 0;
-        for (int i = 0; i < strlen(buffer) && buffer[i] != 0; i++)
+        for (size_t i = 0; buffer[i] != 0 && i < sizeof(buffer); i++)
         {
-            cs = cs ^ buffer[i];
+            cs = cs ^ (uint8_t)buffer[i];
         }
         cs &= 0xff;
 
-        //Save all in currLine
-        sprintf(currLine, "%s*%d", buffer, cs);
+        //Save all in currLine (bounded)
+        snprintf(currLine, sizeof(currLine), "%s*%u", buffer, (unsigned)cs);
         //Increment line number
         m_lineNumber++;
         //Save line

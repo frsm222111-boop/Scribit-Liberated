@@ -128,7 +128,7 @@ bool SISerialManager::loadNextLine()
         //Load first line to resend
         String oldLine;
         sentLines.peekBack(&oldLine, m_resend - 1);
-        strcpy(currLine, oldLine.c_str());
+        strlcpy(currLine, oldLine.c_str(), sizeof(currLine));
         //Decrease line to be resent
         m_resend--;
 
@@ -141,8 +141,8 @@ bool SISerialManager::loadNextLine()
         String extraLine;
         //Get next extra line
         extraLines.remove(&extraLine);
-        //Copy in currLine
-        strcpy(currLine, extraLine.c_str());
+        //Copy in currLine (bounded against BSS overflow)
+        strlcpy(currLine, extraLine.c_str(), sizeof(currLine));
     }
 #ifdef PAUSE_AFTER_Z
     //Check for need of z pause-------------------------------
