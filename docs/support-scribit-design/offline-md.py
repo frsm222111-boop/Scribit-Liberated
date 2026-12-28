@@ -16,13 +16,52 @@ Requirements: No external dependencies - uses only Python standard library.
 # ///
 
 import argparse
+import ipaddress
 import os
 import re
+import socket
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import List, Tuple
+
+MAX_IMAGE_BYTES = 20 * 1024 * 1024  # 20 MB
+ALLOWED_IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico'}
+WINDOWS_RESERVED_NAMES = {
+    'CON', 'PRN', 'AUX', 'NUL',
+    *(f'COM{i}' for i in range(1, 10)),
+    *(f'LPT{i}' for i in range(1, 10)),
+}
+
+
+def validate_public_url(url: str) -> None:
+    """Validate scheme and ensure resolved IPs are globally routable (SSRF defense)."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+        raise ValueError(f"Unsupported or invalid URL: {url}")
+    infos = socket.getaddrinfo(parsed.hostname, parsed.port or (443 if parsed.scheme == 'https' else 80), type=socket.SOCK_STREAM)
+    if not infos:
+        raise ValueError(f"Unable to resolve host: {parsed.hostname}")
+    for _, _, _, _, sockaddr in infos:
+        ip_obj = ipaddress.ip_address(sockaddr[0])
+        if (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            raise ValueError(f"Blocked non-public address {ip_obj} for {parsed.hostname}")
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved_url = urllib.parse.urljoin(req.full_url, newurl)
+        validate_public_url(resolved_url)
+        return super().redirect_request(req, fp, code, msg, headers, resolved_url)
 
 
 def extract_image_urls(content: str) -> List[Tuple[str, str]]:
@@ -60,62 +99,87 @@ def extract_image_urls(content: str) -> List[Tuple[str, str]]:
 
 def sanitize_filename(url: str) -> str:
     """
-    Create a safe filename from a URL.
+    Create a safe image filename from a URL.
     """
-    # Parse the URL to get the filename
     parsed = urllib.parse.urlparse(url)
     filename = os.path.basename(parsed.path)
-    
-    # If no filename in path, create one from the URL
+
     if not filename or '.' not in filename:
-        # Use the last part of the path or create a generic name
         path_parts = [p for p in parsed.path.split('/') if p]
-        if path_parts:
-            filename = path_parts[-1]
-        else:
-            filename = 'image'
-        
-        # Try to guess extension from URL or use .jpg as default
-        if not '.' in filename:
-            filename += '.jpg'
-    
-    # Sanitize the filename
-    filename = re.sub(r'[<>:"/\\|?*]', '_', filename)
-    filename = filename.strip('.')
-    
-    # Ensure it's not empty
-    if not filename:
-        filename = 'image.jpg'
-    
-    return filename
+        filename = path_parts[-1] if path_parts else 'image'
+
+    # Strip unsafe/control characters and bound length
+    filename = re.sub(r'[\x00-\x1f<>:"/\\|?*]', '_', filename)
+    filename = filename.strip('. ')
+
+    stem, ext = os.path.splitext(filename)
+    ext = ext.lower()
+    if ext not in ALLOWED_IMAGE_EXTS:
+        ext = '.jpg'
+
+    stem = stem[:100].strip('. ') or 'image'
+    if stem.upper() in WINDOWS_RESERVED_NAMES:
+        stem = f'_{stem}'
+
+    return f'{stem}{ext}'
 
 
-def download_image(url: str, filepath: Path) -> bool:
+def download_image(url: str, filepath: Path, attachments_dir: Path = None) -> bool:
     """
-    Download an image from URL to filepath.
-    
+    Download an image from a validated public URL to filepath with size limits.
+
     Returns True if successful, False otherwise.
     """
     try:
-        # Create a request with a user agent to avoid blocking
+        validate_public_url(url)
+
+        if attachments_dir is not None:
+            resolved_dir = attachments_dir.resolve()
+            resolved_file = filepath.resolve()
+            if not resolved_file.is_relative_to(resolved_dir):
+                raise ValueError("Refusing to write outside attachments directory")
+
         req = urllib.request.Request(
             url,
             headers={
                 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36'
             }
         )
-        
-        with urllib.request.urlopen(req, timeout=30) as response:
-            if response.status == 200:
-                filepath.parent.mkdir(parents=True, exist_ok=True)
-                with open(filepath, 'wb') as f:
-                    f.write(response.read())
-                print(f"✓ Downloaded: {filepath.name}")
-                return True
-            else:
+
+        opener = urllib.request.build_opener(_SafeRedirectHandler)
+        with opener.open(req, timeout=30) as response:
+            if response.status != 200:
                 print(f"✗ HTTP {response.status} for: {url}")
                 return False
-                
+
+            ctype = (response.headers.get('Content-Type') or '').split(';')[0].strip().lower()
+            if ctype and not ctype.startswith('image/') or ctype == 'image/svg+xml':
+                print(f"✗ Rejected non-raster Content-Type '{ctype}' for: {url}")
+                return False
+
+            filepath.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(filepath), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            written = 0
+            try:
+                with os.fdopen(fd, 'wb') as f:
+                    while True:
+                        chunk = response.read(65536)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > MAX_IMAGE_BYTES:
+                            raise ValueError(f"Image exceeds {MAX_IMAGE_BYTES} byte limit")
+                        f.write(chunk)
+            except Exception:
+                try:
+                    filepath.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                raise
+
+            print(f"✓ Downloaded: {filepath.name}")
+            return True
+
     except Exception as e:
         print(f"✗ Failed to download {url}: {e}")
         return False
@@ -172,7 +236,7 @@ def process_markdown_file(md_path: Path) -> bool:
         filepath = attachments_dir / filename
         
         print(f"Downloading: {url}")
-        if download_image(url, filepath):
+        if download_image(url, filepath, attachments_dir=attachments_dir):
             # Update the markdown content
             relative_path = f"attachments/{filename}"
             

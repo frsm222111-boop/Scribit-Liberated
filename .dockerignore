@@ -1,0 +1,43 @@
+# Docker ignore file for Scribit Firmware build (context: repository root)
+
+# Git & local agent/secret files
+.git
+.gitignore
+.gitmodules
+.claude/
+.secrets
+.vercel/
+
+# Build outputs & mirrors not needed in Docker image
+docker/build.sh
+docker/builds/
+docker/compile
+meteca_mirror/
+gui-app/node_modules/
+gui-app/out/
+gui-app/dist/
+
+# Documentation & tests not needed in build container
+firmware-tech.md
+docs/
+tests/
+README.md
+
+# IDE, OS, temporary & log files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+*.db
+*.o
+*.a
+*.so
+build/
+dist/
+tmp/
+temp/
+*.tmp
+*.log

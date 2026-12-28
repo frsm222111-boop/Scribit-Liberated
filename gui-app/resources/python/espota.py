@@ -42,7 +42,9 @@ import os
 import optparse
 import logging
 import hashlib
-import random
+import ipaddress
+import secrets
+import time
 
 # Commands
 FLASH = 0
@@ -78,31 +80,60 @@ def update_progress(progress):
     sys.stderr.flush()
 
 def serve(remoteAddr, localAddr, remotePort, localPort, password, filename, command = FLASH):
-  # Create a TCP/IP socket
-  sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-  # Listen on ALL interfaces (0.0.0.0) so the ESP's connect-back is accepted regardless of which
-  # interface/IP Windows steers it to on a multi-homed PC. The ESP still dials the invitation's
-  # source IP (pinned to localAddr by the UDP bind below), so this only widens what we accept.
-  server_address = ('', localPort)
-  logging.info('Starting on %s:%s (accepting on all interfaces)', str(localAddr), str(localPort))
   try:
-    sock.bind(server_address)
-    sock.listen(1)
-  except:
-    logging.error("Listen Failed")
+    remote_ip = str(ipaddress.IPv4Address(remoteAddr))
+  except ValueError:
+    logging.error("Invalid ESP IPv4 address: %s", remoteAddr)
+    return 1
+
+  if localAddr and localAddr != "0.0.0.0":
+    try:
+      localAddr = str(ipaddress.IPv4Address(localAddr))
+    except ValueError:
+      logging.error("Invalid host IPv4 address: %s", localAddr)
+      return 1
+
+  if not (1 <= int(remotePort) <= 65535) or not (1 <= int(localPort) <= 65535):
+    logging.error("Invalid OTA port")
+    return 1
+
+  if not os.path.isfile(filename):
+    logging.error("Image file not found: %s", filename)
     return 1
 
   content_size = os.path.getsize(filename)
-  f = open(filename,'rb')
-  file_md5 = hashlib.md5(f.read()).hexdigest()
-  f.close()
+  if content_size <= 0:
+    logging.error("Image file is empty: %s", filename)
+    return 1
+
+  # Create a TCP/IP socket
+  sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+  # Listen on ALL interfaces (0.0.0.0) so the ESP's connect-back is accepted regardless of which
+  # interface/IP Windows steers it to on a multi-homed PC. The peer IP is strictly verified against
+  # remote_ip after accept() below so unrelated LAN hosts cannot hijack the transfer.
+  server_address = ('', localPort)
+  logging.info('Starting on %s:%s (accepting verified peer %s)', str(localAddr), str(localPort), remote_ip)
+  try:
+    sock.bind(server_address)
+    sock.listen(1)
+  except Exception:
+    logging.error("Listen Failed")
+    sock.close()
+    return 1
+
+  md5_hasher = hashlib.md5()
+  with open(filename, 'rb') as f:
+    for block in iter(lambda: f.read(65536), b''):
+      md5_hasher.update(block)
+  file_md5 = md5_hasher.hexdigest()
   logging.info('Upload size: %d', content_size)
   message = '%d %d %d %s\n' % (command, localPort, content_size, file_md5)
 
   # Wait for a connection
   inv_trys = 0
   data = ''
-  msg = 'Sending invitation to %s ' % (remoteAddr)
+  sock2 = None
+  msg = 'Sending invitation to %s ' % (remote_ip)
   sys.stderr.write(msg)
   sys.stderr.flush()
   while (inv_trys < 10):
@@ -113,37 +144,47 @@ def serve(remoteAddr, localAddr, remotePort, localPort, password, filename, comm
     # Wi-Fi adapters Windows may otherwise source it from the other adapter, and the robot then
     # tries to reach an unreachable IP -> "No response from device".
     if localAddr:
-      try: sock2.bind((localAddr, 0))
-      except Exception: pass
-    remote_address = (remoteAddr, int(remotePort))
+      try:
+        sock2.bind((localAddr, 0))
+      except Exception:
+        pass
+    remote_address = (remote_ip, int(remotePort))
     try:
       sent = sock2.sendto(message.encode(), remote_address)
-    except:
+    except Exception:
       sys.stderr.write('failed\n')
       sys.stderr.flush()
       sock2.close()
-      logging.error('Host %s Not Found', remoteAddr)
+      sock.close()
+      logging.error('Host %s Not Found', remote_ip)
       return 1
     sock2.settimeout(TIMEOUT)
     try:
-      data = sock2.recv(37).decode()
-      break;
-    except:
+      data = sock2.recv(37).decode(errors='replace')
+      break
+    except Exception:
       sys.stderr.write('.')
       sys.stderr.flush()
       sock2.close()
+      sock2 = None
   sys.stderr.write('\n')
   sys.stderr.flush()
-  if (inv_trys == 10):
+  if sock2 is None:
     logging.error('No response from the ESP')
+    sock.close()
     return 1
   if "OK" not in data:
-    if(data.startswith('AUTH')):
-      nonce = data.split()[1]
-      cnonce_text = '%s%u%s%s' % (filename, content_size, file_md5, remoteAddr)
-      cnonce = hashlib.md5(cnonce_text.encode()).hexdigest()
+    if (data.startswith('AUTH')):
+      parts = data.split()
+      if len(parts) < 2:
+        logging.error('Malformed AUTH challenge from device')
+        sock2.close()
+        sock.close()
+        return 1
+      nonce = parts[1]
+      cnonce = secrets.token_hex(16)
       passmd5 = hashlib.md5(password.encode()).hexdigest()
-      result_text = '%s:%s:%s' % (passmd5 ,nonce, cnonce)
+      result_text = '%s:%s:%s' % (passmd5, nonce, cnonce)
       result = hashlib.md5(result_text.encode()).hexdigest()
       sys.stderr.write('Authenticating...')
       sys.stderr.flush()
@@ -151,35 +192,50 @@ def serve(remoteAddr, localAddr, remotePort, localPort, password, filename, comm
       sock2.sendto(message.encode(), remote_address)
       sock2.settimeout(10)
       try:
-        data = sock2.recv(32).decode()
-      except:
+        data = sock2.recv(32).decode(errors='replace')
+      except Exception:
         sys.stderr.write('FAIL\n')
         logging.error('No Answer to our Authentication')
         sock2.close()
+        sock.close()
         return 1
       if (data != "OK"):
         sys.stderr.write('FAIL\n')
         logging.error('%s', data)
         sock2.close()
-        sys.exit(1);
+        sock.close()
         return 1
       sys.stderr.write('OK\n')
     else:
       logging.error('Bad Answer: %s', data)
       sock2.close()
+      sock.close()
       return 1
   sock2.close()
 
   logging.info('Waiting for device...')
+  connection = None
+  deadline = time.monotonic() + 30.0
   try:
-    sock.settimeout(30)
-    connection, client_address = sock.accept()
+    while True:
+      remaining = deadline - time.monotonic()
+      if remaining <= 0:
+        raise socket.timeout()
+      sock.settimeout(remaining)
+      candidate, client_address = sock.accept()
+      if client_address[0] != remote_ip:
+        logging.warning('Rejected unexpected OTA TCP peer %s (expected %s)', client_address[0], remote_ip)
+        candidate.close()
+        continue
+      connection = candidate
+      break
     sock.settimeout(None)
     connection.settimeout(None)
-  except:
+  except Exception:
     logging.error('No response from device')
     sock.close()
     return 1
+  f = None
   try:
     f = open(filename, "rb")
     if (PROGRESS):
@@ -188,29 +244,25 @@ def serve(remoteAddr, localAddr, remotePort, localPort, password, filename, comm
       sys.stderr.write('Uploading')
       sys.stderr.flush()
     offset = 0
+    lastResponseContainedOK = False
     while True:
       chunk = f.read(1024)
-      if not chunk: break
+      if not chunk:
+        break
       offset += len(chunk)
-      update_progress(offset/float(content_size))
+      update_progress(offset / float(content_size))
       connection.settimeout(10)
       try:
         connection.sendall(chunk)
         res = connection.recv(10)
-        lastResponseContainedOK = 'OK' in res.decode()
-      except:
+        lastResponseContainedOK = 'OK' in res.decode(errors='replace')
+      except Exception:
         sys.stderr.write('\n')
         logging.error('Error Uploading')
-        connection.close()
-        f.close()
-        sock.close()
         return 1
 
     if lastResponseContainedOK:
       logging.info('Success')
-      connection.close()
-      f.close()
-      sock.close()
       return 0
 
     sys.stderr.write('\n')
@@ -219,10 +271,10 @@ def serve(remoteAddr, localAddr, remotePort, localPort, password, filename, comm
     try:
       count = 0
       while True:
-        count=count+1
+        count = count + 1
         connection.settimeout(60)
-        data = connection.recv(32).decode()
-        logging.info('Result: %s' ,data)
+        data = connection.recv(32).decode(errors='replace')
+        logging.info('Result: %s', data)
 
         if data.find("OK") >= 0:
             data = "OK"
@@ -231,31 +283,21 @@ def serve(remoteAddr, localAddr, remotePort, localPort, password, filename, comm
           sys.stderr.write('Success')
           sys.stderr.flush()
           logging.info('Success')
-          connection.close()
-          f.close()
-          sock.close()
-          return 0;
+          return 0
         if count == 5:
           logging.error('Error response from device')
-          connection.close()
-          f.close()
-          sock.close()
           return 1
-        
+
     except Exception:
       logging.error('No Result!')
-      connection.close()
-      f.close()
-      sock.close()
       return 1
 
-
   finally:
-    connection.close()
-    f.close()
-
-  sock.close()
-  return 1
+    if connection is not None:
+      connection.close()
+    if f is not None:
+      f.close()
+    sock.close()
 # end serve
 
 
@@ -289,7 +331,7 @@ def parser(unparsed_args):
     dest = "host_port",
     type = "int",
     help = "Host server ota Port. Default random 10000-60000",
-    default = random.randint(10000,60000)
+    default = secrets.randbelow(50001) + 10000
   )
   parser.add_option_group(group)
 
@@ -360,7 +402,10 @@ def main(args):
     loglevel = logging.DEBUG
 
   logging.basicConfig(level = loglevel, format = '%(asctime)-8s [%(levelname)s]: %(message)s', datefmt = '%H:%M:%S')
-  logging.debug("Options: %s", str(options))
+  safe_opts = dict(vars(options))
+  if safe_opts.get('auth'):
+    safe_opts['auth'] = '[REDACTED]'
+  logging.debug("Options: %s", str(safe_opts))
 
   # check options
   global PROGRESS

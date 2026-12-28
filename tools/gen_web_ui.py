@@ -16,7 +16,11 @@ then rebuild + reflash the ESP32 firmware.
 import argparse
 import gzip
 import os
+import re
 import sys
+
+SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+TEXT_EXTENSIONS = {".html", ".htm", ".js", ".css", ".json", ".svg"}
 
 # Only these extensions are embedded. g-code samples are intentionally excluded
 # (they are large and not needed for the UI to load).
@@ -78,14 +82,26 @@ def main() -> int:
         return 1
 
     files = []
+    seen_vars = set()
     for name in sorted(os.listdir(data_dir)):
         full = os.path.join(data_dir, name)
+        if os.path.islink(full):
+            print(f"ERROR: refusing to follow symlink in data dir: {name}", file=sys.stderr)
+            return 1
         if not os.path.isfile(full):
             continue
         ext = os.path.splitext(name)[1].lower()
         if ext not in CONTENT_TYPES:
             continue  # skip g-code and anything non-web
-        files.append((name, full, CONTENT_TYPES[ext]))
+        if not SAFE_FILENAME_RE.match(name) or ".." in name:
+            print(f"ERROR: unsafe asset filename rejected: {name!r}", file=sys.stderr)
+            return 1
+        var = "EMB_" + sanitize(name)
+        if var in seen_vars:
+            print(f"ERROR: C identifier collision for {name!r} -> {var}", file=sys.stderr)
+            return 1
+        seen_vars.add(var)
+        files.append((name, full, CONTENT_TYPES[ext], ext))
 
     if not files:
         print(f"ERROR: no embeddable web assets found in {data_dir}", file=sys.stderr)
@@ -111,13 +127,15 @@ def main() -> int:
     table = []
     total = 0
     total_raw = 0
-    for name, full, ct in files:
+    for name, full, ct, ext in files:
         with open(full, "rb") as f:
             data = f.read()
+        if ext in TEXT_EXTENSIONS:
+            data = data.replace(b"\r\n", b"\n")
         raw_len = len(data)
         total_raw += raw_len
-        # gzip-compress; only keep it if it actually shrinks the asset.
-        gzdata = gzip.compress(data, 9)
+        # Deterministic gzip compression (mtime=0); only keep if smaller.
+        gzdata = gzip.compress(data, compresslevel=9, mtime=0)
         if len(gzdata) < raw_len:
             data = gzdata
             gz = 1
@@ -152,7 +170,7 @@ def main() -> int:
     print(f"Wrote {out_path}")
     print(f"Embedded {len(files)} files: {total_raw} bytes raw -> {total} bytes stored "
           f"(saved {total_raw - total} bytes, {100*(total_raw-total)//max(1,total_raw)}%):")
-    for name, _, ct in files:
+    for name, _, ct, _ in files:
         print(f"  /{name}  ({ct})")
     return 0
 

@@ -4,12 +4,12 @@
 
 Firmware binaries are attached to GitHub Releases tagged `v*.*.*`.
 
-**Latest Release:** [github.com/karimi/unbrickit/releases/latest](https://github.com/karimi/unbrickit/releases/latest)
+**Latest Release:** [github.com/frsm222111-boop/Scribit-Liberated/releases/latest](https://github.com/frsm222111-boop/Scribit-Liberated/releases/latest)
 
 Each release includes:
-- `ScribitESP.ino.bin` — ESP32 firmware (local mode, MQTT disabled)
-- `MK4duo.ino.bin` — SAMD21 firmware (unchanged from upstream)
-- `ScribitESP.ino.partitions.bin` — ESP32 partition table
+- `ScribitESP.ino.bin` — ESP32 firmware (local mode, MQTT disabled, embedded web UI)
+- `espota.py` — Patched OTA upload script (accepts Briki `OK <size>` reply)
+- `MK4duo.ino.bin` — SAMD21 motion-control firmware (when updated; see `v1.7.4`)
 
 ## Flashing via GUI App
 
@@ -17,20 +17,19 @@ The Electron GUI app (`gui-app/`) is the recommended way to flash firmware. It b
 
 ## Manual Flashing
 
-If using the GUI isn't an option, use `espota.py` from the Briki SDK:
+If using the GUI isn't an option, use the patched `espota.py` from the latest release (or `gui-app/resources/python/espota.py`):
 
 ```bash
 # ESP32 firmware
 python espota.py -i <device-ip> -p 3232 -f ScribitESP.ino.bin
 
-# SAMD21 firmware
+# SAMD21 firmware (only if needed)
 python espota.py -i <device-ip> -p 3232 -c -f MK4duo.ino.bin
-
-# Partition table
-python espota.py -i <device-ip> -p 3232 -s -f ScribitESP.ino.partitions.bin
 ```
 
-**NOTE:** Use `MK4duo.ino.bin` (NOT the `with_bootloader` version) for OTA. The bootloader version is only for initial USB flashing.
+> **WARNING:** Do **NOT** pass `-s` with `ScribitESP.ino.partitions.bin`. The `-s` flag flashes the SPIFFS data partition (not the partition table) and corrupts SPIFFS. The web UI is embedded directly inside `ScribitESP.ino.bin`.
+
+**NOTE:** Use `MK4duo.ino.bin` (NOT the `with_bootloader` version) for OTA. The bootloader version is only for initial USB/SWD flashing.
 
 ## Building from Source
 
