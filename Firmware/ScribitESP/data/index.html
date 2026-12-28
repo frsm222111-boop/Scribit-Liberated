@@ -632,7 +632,11 @@
           <button type="button" class="jog-btn jb-right" id="jog-right" aria-label="move right">▶</button>
           <button type="button" class="jog-btn jb-down"  id="jog-down"  aria-label="move down">▼</button>
         </div>
-        <p class="section-hint">Nudge the robot with the pen up — true up / down / left / right. The tracked position updates after each move. Make sure pens are lifted first.</p>
+        <div class="jog-extra-actions" style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;align-items:center;">
+          <button type="button" class="btn secondary" id="jog-motors-off" title="Cut stepper holding torque (M18) so you can position the robot by hand">🔓 Release Motors (Freewheel)</button>
+          <label style="display:inline-flex;align-items:center;gap:6px;font-size:0.85rem;cursor:pointer;"><input type="checkbox" id="jog-override-bounds"> Override jog bounds</label>
+        </div>
+        <p class="section-hint">Nudge the robot with the pen up — true up / down / left / right. Use <b>Release Motors</b> to hand-position or check <b>Override jog bounds</b> when resyncing position.</p>
       </div>
     </section>
 

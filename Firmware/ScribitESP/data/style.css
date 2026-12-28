@@ -960,3 +960,5 @@ input[type="range"]::-moz-range-thumb {
   resize: vertical;
 }
 .diag-desc:focus { outline: none; border-color: var(--accent); }
+
+.pen-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; vertical-align: middle; border: 1px solid rgba(255,255,255,0.45); }

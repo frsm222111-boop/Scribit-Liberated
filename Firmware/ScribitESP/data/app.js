@@ -99,8 +99,9 @@ function makePenPicker(onChange) {
   // Round carousel hub with the 4 sockets clustered on the left (gap on the
   // right = the active/drawing position), matching the physical device:
   // slot1 upper-left, slot2 top, slot3 lower-left, slot4 bottom.
-  var SLOT_ANGLE = [-145, -95, 145, 95];  // degrees (0=right, +down)
-  var ROT = 90;                            // clockwise rotation of the whole cluster (deg)
+  // Arrange slots 1 -> 2 -> 3 -> 4 cleanly left-to-right across the top arc
+  var SLOT_ANGLE = [-175, -125, -55, -5];  // degrees (0=right, +down)
+  var ROT = 0;
   function render() {
     box.className = 'pen-rack carousel';
     box.innerHTML = '';
@@ -257,7 +258,7 @@ function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 // and stalls on anything but the smallest files). The firmware keeps the device
 // in PRINTING for the duration and replies {"status":"full"} when its line buffer
 // is full, so we apply backpressure (retry) and never overflow it.
-var streamActive = false, streamCancel = false, streamPaused = false, streamPct = 0;
+var streamActive = false, streamCancel = false, streamPaused = false, streamPct = 0, streamLineIdx = -1, streamSendingIdx = -1, streamPhase = '';
 
 // Screen wake-lock: a phone/laptop screen sleeping mid-draw stalls the line feed.
 // Hold a wake-lock for the duration of a drawing so the controlling device stays awake.
@@ -308,20 +309,31 @@ function gcodeLeavesCanvas(lines) {
 // can fill it in as we plot. Same string-length simulation as the canvas/anchor guard.
 // Returns null if uncalibrated (we just skip the preview then).
 function previewFromLines(lines) {
-  var A = calibMM.anchor, L = calibMM.left, R = calibMM.right;
+  var A = calibMM.anchor;
+  var cur = (typeof jogCurrent === 'function' && jogCurrent()) || { L: calibMM.left, R: calibMM.right };
+  var L = cur.L, R = cur.R;
   if (!A || !L || !R) return null;
   var p0 = calcPosition(A, L, R);
-  var pts = [[p0.x, p0.y]];
+  var pts = [[p0.x, p0.y, -1, false]];
   var minX = p0.x, maxX = p0.x, minY = p0.y, maxY = p0.y;
+  var relMode = false, firstZ = false, penZ = 0, penDown = false;
   for (var i = 0; i < lines.length; i++) {
     var m = lines[i];
+    if (m.indexOf('G90') === 0) { relMode = false; firstZ = false; penZ = 0; penDown = false; continue; }
+    if (m.indexOf('G91') === 0) { relMode = true; firstZ = true; penZ = 0; penDown = false; continue; }
     if (m.charAt(0) !== 'G') continue;
+    var zm = m.match(/Z(-?\d+(?:\.\d+)?)/);
+    if (zm && relMode) {
+      var dz = parseFloat(zm[1]);
+      if (firstZ && Math.abs(dz + 70) < 0.5) { firstZ = false; penZ = 0; penDown = false; }
+      else { firstZ = false; if (Math.abs(Math.abs(dz) - 72) < 0.5) { penZ = 0; penDown = false; } else { penZ += dz; penDown = (penZ < -1); } }
+    }
     var xm = m.match(/X(-?\d+(?:\.\d+)?)/), ym = m.match(/Y(-?\d+(?:\.\d+)?)/);
     if (!xm && !ym) continue;
     if (xm) L += parseFloat(xm[1]);
     if (ym) R += -parseFloat(ym[1]);
     var p = calcPosition(A, L, R);
-    pts.push([p.x, p.y]);
+    pts.push([p.x, p.y, i, penDown]);
     if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
     if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y;
   }
@@ -377,29 +389,32 @@ async function samdIdle() {
   catch (e) { return false; }
 }
 // Wait for the command just sent to finish on the SAMD. Returns false on timeout.
-async function waitSamdDone(toMs) {
+async function waitSamdDone(toMs, minWaitMs) {
   var t0 = Date.now(), saw = false, clear = 0;
+  var minWait = minWaitMs || 600;
   while (true) {
     if (streamCancel) return true;
     await sleep(120);
     if (await samdIdle()) clear++; else { saw = true; clear = 0; }
     var el = Date.now() - t0;
-    if (saw && clear >= 2) return true;             // moved (saw busy) then settled
-    if (!saw && clear >= 2 && el > 600) return true; // fast/instant command
-    if (el > toMs) return false;                     // hung
+    if (saw && clear >= 2) return true;                 // moved (saw busy) then settled
+    if (!saw && clear >= 2 && el > minWait) return true; // fast/instant command
+    if (el > toMs) return false;                         // hung
   }
 }
 function samdTimeout(line) {
-  if (line.indexOf('G77') === 0) return 90000;  // carousel homing is slow
-  if (/^G[0-3]\b/.test(line)) return 30000;     // motion
-  return 8000;                                  // instant M/G commands
+  if (line.indexOf('G77') === 0) return 90000;          // carousel homing is slow
+  if (/^M(?:18|84|400)\b/.test(line)) return 180000;    // M18/M84/M400 call stepper.synchronize() and drain buffered motion
+  if (/^G(?:90|91)\b/.test(line)) return 60000;         // G90/G91 immediately follow G77/Z-moves; never false-timeout
+  if (/^G[0-3]\b/.test(line)) return 45000;             // motion
+  return 20000;                                         // other M/G commands
 }
 
 async function _runStream(lines) {
   streamActive = true;
   streamCancel = false;
   streamPaused = false;
-  streamPct = 0;
+  streamPct = 0; streamLineIdx = -1; streamSendingIdx = -1; streamPhase = 'Starting…';
   acquireWakeLock();
   var ok = false;
   var logEntry = logDrawStart(lines);
@@ -414,6 +429,11 @@ async function _runStream(lines) {
       while (streamPaused && !streamCancel) { await sleep(200); }
       if (streamCancel) break;
       var seq = i + 1;                 // 1-based; firmware dedupes resent seqs
+      streamSendingIdx = i;
+      if (lines[i].indexOf('G77') === 0) streamPhase = 'Homing pen…';
+      else if (/^M(?:18|84|400)\b/.test(lines[i])) streamPhase = 'Finishing move…';
+      else if (/[XY]/.test(lines[i])) streamPhase = 'Moving';
+      else if (/Z/.test(lines[i])) streamPhase = 'Setting pen…';
       var tries = 0;                   // buffer-full backoff count
       var netFails = 0;                // consecutive transient request failures
       while (true) {
@@ -446,17 +466,19 @@ async function _runStream(lines) {
       if (lines[i].indexOf('G77') === 0) {
         done = false;
         for (var k = 0; k < 4 && !done && !streamCancel; k++) {
-          done = await waitSamdDone(90000);
+          done = await waitSamdDone(90000, 3500); // MK4duo keepalive is every 2s — wait >3.5s so G77 never exits early before busy:processing arrives
           if (!done) { try { await apiPost('/gcode', 'M410', true); } catch (e) {} await sleep(2000); }
         }
       } else {
-        done = await waitSamdDone(samdTimeout(lines[i]));
+        var syncMinWait = /^M(?:18|84|400)\b/.test(lines[i]) ? 3500 : 600;
+        done = await waitSamdDone(samdTimeout(lines[i]), syncMinWait);
       }
       if (!done && !streamCancel) throw new Error('robot stalled at line ' + (i + 1) + ': ' + lines[i]);
       if (streamCancel) break;
       var mx = lines[i].match(/X(-?\d+(?:\.\d+)?)/), my = lines[i].match(/Y(-?\d+(?:\.\d+)?)/);
       if (mx) sumX += parseFloat(mx[1]);
       if (my) sumY += parseFloat(my[1]);
+      streamLineIdx = i;
       streamPct = Math.round(100 * (i + 1) / lines.length);
       if (i % 5 === 0) showToast('Drawing… ' + streamPct + '%', '');
     }
@@ -977,6 +999,7 @@ function svgToGcode(svgText, anchorDist, leftLen, rightLen, opts) {
     'G1 Z160 ; overshoot to seat pen 1',
     'G91 ; relative mode',
     'G1 Z-70 ; settle pen 1 up (now at Z90)',
+    'G1 F600',
     'G1 F' + SETTINGS.feed,
   ];
 
@@ -986,7 +1009,12 @@ function svgToGcode(svgText, anchorDist, leftLen, rightLen, opts) {
   var penZRel = 0;
   var penClear = 12; // travel-clearance retract; must stay < 72 (the carousel-index step)
   var currentPen = 1;
-  function goZ(target) { var d = target - penZRel; if (d) gcode.push('G1 Z' + d); penZRel = target; }
+  var zFeed = 600, drawFeed = SETTINGS.feed, curFeed = drawFeed;
+  function goZ(target) {
+    var d = target - penZRel;
+    if (d) { gcode.push('G1 Z' + d + ' F' + zFeed); curFeed = zFeed; }
+    penZRel = target;
+  }
 
   // Collect all points with pen info for bounding. opts.colorMap overrides a
   // color's pen assignment (the Upload tab's color->slot mapper); opts.penOverride
@@ -1050,11 +1078,12 @@ function svgToGcode(svgText, anchorDist, leftLen, rightLen, opts) {
       var penDist = penNum - currentPen;
 
       if (currentPen === 4 && penNum === 1) {
-        gcode.push('G1 Z' + (72 * pdir), 'G1 Z' + (72 * pdir), 'G1 Z' + (60 * pdir), 'G1 Z' + (-60 * pdir));
+        gcode.push('G1 Z' + (72 * pdir) + ' F' + zFeed, 'G1 Z' + (72 * pdir) + ' F' + zFeed, 'G1 Z' + (60 * pdir) + ' F' + zFeed, 'G1 Z' + (-60 * pdir) + ' F' + zFeed);
       } else {
-        for (var p = 0; p < Math.abs(penDist); p++) gcode.push('G1 Z' + (72 * pdir));
-        gcode.push('G1 Z' + (60 * pdir), 'G1 Z' + (-60 * pdir));
+        for (var p = 0; p < Math.abs(penDist); p++) gcode.push('G1 Z' + (72 * pdir) + ' F' + zFeed);
+        gcode.push('G1 Z' + (60 * pdir) + ' F' + zFeed, 'G1 Z' + (-60 * pdir) + ' F' + zFeed);
       }
+      curFeed = zFeed;
 
       currentPen = penNum;
       penZRel = 0;
@@ -1077,13 +1106,15 @@ function svgToGcode(svgText, anchorDist, leftLen, rightLen, opts) {
       // single long move bows into an arc. Pen-up travel moves stay single.
       var cur = calcPosition(anchorDist, currentL, currentR);
       var segLen = Math.hypot(targetX - cur.x, targetY - cur.y);
-      var nSeg = penDown ? Math.max(1, Math.ceil(segLen / seg)) : 1;
+      var nSeg = penDown ? Math.max(1, Math.ceil(segLen / seg)) : Math.max(1, Math.ceil(segLen / 150));
       for (var s = 1; s <= nSeg; s++) {
         var t = s / nSeg;
         var ix = cur.x + (targetX - cur.x) * t;
         var iy = cur.y + (targetY - cur.y) * t;
         var sl = calcStringLengths(anchorDist, ix, iy);
-        gcode.push('G1 X' + (sl[0] - currentL).toFixed(3) + ' Y' + (-(sl[1] - currentR)).toFixed(3));
+        var fSuffix = (curFeed !== drawFeed) ? (' F' + drawFeed) : '';
+        curFeed = drawFeed;
+        gcode.push('G1 X' + (sl[0] - currentL).toFixed(3) + ' Y' + (-(sl[1] - currentR)).toFixed(3) + fSuffix);
         currentL = sl[0];
         currentR = sl[1];
       }
@@ -1093,9 +1124,18 @@ function svgToGcode(svgText, anchorDist, leftLen, rightLen, opts) {
   // Return to start
   goZ(penClear); // lift clear of the wall before the return travel
 
-  var finalDeltaL = leftLen - currentL;
-  var finalDeltaR = rightLen - currentR;
-  gcode.push('G1 X' + finalDeltaL.toFixed(3) + ' Y' + (-finalDeltaR).toFixed(3));
+  var curEnd = calcPosition(anchorDist, currentL, currentR);
+  var homeXY = calcPosition(anchorDist, leftLen, rightLen);
+  var retDist = Math.hypot(homeXY.x - curEnd.x, homeXY.y - curEnd.y);
+  var retSegs = Math.max(1, Math.ceil(retDist / 150));
+  for (var rs = 1; rs <= retSegs; rs++) {
+    var rt = rs / retSegs;
+    var rsl = (rs === retSegs) ? [leftLen, rightLen] : calcStringLengths(anchorDist, curEnd.x + (homeXY.x - curEnd.x) * rt, curEnd.y + (homeXY.y - curEnd.y) * rt);
+    var rfSuffix = (curFeed !== drawFeed) ? (' F' + drawFeed) : '';
+    curFeed = drawFeed;
+    gcode.push('G1 X' + (rsl[0] - currentL).toFixed(3) + ' Y' + (-(rsl[1] - currentR)).toFixed(3) + rfSuffix);
+    currentL = rsl[0]; currentR = rsl[1];
+  }
   gcode.push('M18 ; Disable steppers');
 
   return gcode.join('\n');
@@ -1773,7 +1813,7 @@ if (btnCenter) btnCenter.addEventListener('click', async function () {
 // ---- Manual move / jog D-pad -----------------------------------------------------------------
 // True cardinal jog: convert the tracked position to (x,y), step it in mm, convert back to string
 // lengths, and stream the relative move with the pen UP. _runStream() auto-advances MACHINE_POS.
-var JOG = { stepMM: 152.4, feed: 1500 };   // default 6", F1500
+var JOG = { stepMM: 152.4, feed: 1000 };   // default 6", F1000
 var jogStepsBar = document.getElementById('jog-steps');
 var jogPosEl = document.getElementById('jog-pos');
 
@@ -1798,14 +1838,26 @@ async function jogMove(dirX, dirY) {   // dirX:+right, dirY:+down (toward floor)
   if (!cur) { showToast('No position yet — calibrate or center first', 'error'); return; }
   var A = calibMM.anchor, p = calcPosition(A, cur.L, cur.R);
   var nx = p.x + dirX * JOG.stepMM, ny = p.y + dirY * JOG.stepMM;
-  var bad = [];
-  if (ny < 40) bad.push('too near the anchor line');
-  if (nx < 15) bad.push('past the left anchor');
-  if (nx > A - 15) bad.push('past the right anchor');
-  if (bad.length) { showToast("Can't move there: " + bad.join(', '), 'error'); return; }
-  var sl = calcStringLengths(A, nx, ny);
-  var dL = sl[0] - cur.L, dR = sl[1] - cur.R;
-  var g = 'M17\nG91\nG1 F' + JOG.feed + '\nG1 X' + dL.toFixed(3) + ' Y' + (-dR).toFixed(3) + '\nM18\n';
+  var ovEl = document.getElementById('jog-override-bounds');
+  if (!(ovEl && ovEl.checked)) {
+    var bad = [];
+    if (ny < 40) bad.push('too near the anchor line');
+    if (nx < 15) bad.push('past the left anchor');
+    if (nx > A - 15) bad.push('past the right anchor');
+    if (bad.length) { showToast("Can't move there: " + bad.join(', ') + ' (enable Override jog bounds to force)', 'error'); return; }
+  }
+  var dist = Math.hypot(nx - p.x, ny - p.y);
+  var nSeg = Math.max(1, Math.ceil(dist / 150));
+  var jLines = ['M17', 'G91', 'G1 F' + JOG.feed];
+  var rL = cur.L, rR = cur.R;
+  for (var js_i = 1; js_i <= nSeg; js_i++) {
+    var jt = js_i / nSeg;
+    var jsl = calcStringLengths(A, p.x + (nx - p.x) * jt, p.y + (ny - p.y) * jt);
+    jLines.push('G1 X' + (jsl[0] - rL).toFixed(3) + ' Y' + (-(jsl[1] - rR)).toFixed(3));
+    rL = jsl[0]; rR = jsl[1];
+  }
+  jLines.push('M18');
+  var g = jLines.join('\n') + '\n';
   jogSetEnabled(false);
   try {
     await streamDrawing(g, { bounds: false });   // MACHINE_POS auto-updates on stream completion
@@ -1819,7 +1871,7 @@ async function jogMove(dirX, dirY) {   // dirX:+right, dirY:+down (toward floor)
   }
 }
 function jogSetEnabled(on) {
-  ['jog-up', 'jog-down', 'jog-left', 'jog-right'].forEach(function (id) { var b = document.getElementById(id); if (b) b.disabled = !on; });
+  ['jog-up', 'jog-down', 'jog-left', 'jog-right', 'jog-motors-off'].forEach(function (id) { var b = document.getElementById(id); if (b) b.disabled = !on; });
 }
 
 if (jogStepsBar) jogStepsBar.addEventListener('click', function (e) {
@@ -1908,6 +1960,7 @@ calibApplyBtn.addEventListener('click', function () {
   if (!r) { showToast('Fix the calibration values first', 'error'); return; }
   localStorage.setItem('scribit_last_calib', JSON.stringify({ anchor: r.anchor, left: +r.L.toFixed(1), right: +r.R.toFixed(1), canvasW: r.canvasW, canvasH: r.canvasH }));
   setMachinePos(r.L, r.R);   // applying calibration declares the robot is AT this position now
+  var ovCb = document.getElementById('jog-override-bounds'); if (ovCb) ovCb.checked = false;
   showToast('Calibration applied: anchor ' + r.anchor.toFixed(0) + ', L ' + r.L.toFixed(0) + ', R ' + r.R.toFixed(0), 'success');
 });
 
@@ -2524,6 +2577,21 @@ if (penInvert) {
     return strokes;
   }
   designSeg.addEventListener('click', function (e) { var b = e.target.closest('.seg'); if (!b) return; design = b.dataset.design; Array.prototype.forEach.call(designSeg.children, function (x) { x.classList.toggle('active', x === b); }); render(); });
+  function syncCaltestPenLabels() {
+    Array.prototype.forEach.call(penSeg.children, function (btn) {
+      var p = parseInt(btn.dataset.pen, 10);
+      if (!(p >= 1 && p <= 4)) return;
+      var infoP = PEN_RACK[p - 1] || { color: '#46c6f5', label: 'Pen ' + p };
+      while (btn.firstChild) btn.removeChild(btn.firstChild);
+      var dot = document.createElement('span');
+      dot.className = 'pen-dot';
+      dot.style.background = infoP.color;
+      btn.appendChild(dot);
+      btn.appendChild(document.createTextNode(p + ' · ' + infoP.label));
+    });
+  }
+  syncCaltestPenLabels();
+  document.addEventListener('pens-changed', function () { syncCaltestPenLabels(); render(); });
   penSeg.addEventListener('click', function (e) { var b = e.target.closest('.seg'); if (!b) return; penMode = b.dataset.pen; Array.prototype.forEach.call(penSeg.children, function (x) { x.classList.toggle('active', x === b); }); render(); });
   sizeEl.addEventListener('input', render);
   sendBtn.addEventListener('click', async function () {
@@ -2557,15 +2625,35 @@ if (penInvert) {
     var sc = Math.min((W - pad * 2) / w, (H - pad * 2) / h);
     var ox = (W - w * sc) / 2 - pv.minX * sc, oy = (H - h * sc) / 2 - pv.minY * sc;
     var pts = pv.pts;
-    var done = Math.max(1, Math.floor(pts.length * streamPct / 100));
+    var totalSegs = pts.length - 1;
+    var completedSegs = 0, activeSeg = -1;
+    for (var k = 1; k < pts.length; k++) {
+      var lidx = pts[k][2];
+      if (lidx <= streamLineIdx) completedSegs = k;
+      else if (lidx === streamSendingIdx && activeSeg < 0) activeSeg = k;
+    }
+    if (completedSegs === totalSegs && streamPhase === 'Finishing move…' && totalSegs > 0) {
+      activeSeg = totalSegs; completedSegs = totalSegs - 1;
+    }
     ctx.clearRect(0, 0, W, H);
-    function seg(a, b, style, lw) { ctx.strokeStyle = style; ctx.lineWidth = lw; ctx.beginPath(); ctx.moveTo(a[0] * sc + ox, a[1] * sc + oy); ctx.lineTo(b[0] * sc + ox, b[1] * sc + oy); ctx.stroke(); }
+    function seg(a, b, style, lw, dashed) {
+      ctx.save(); ctx.strokeStyle = style; ctx.lineWidth = lw;
+      if (dashed) ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.moveTo(a[0] * sc + ox, a[1] * sc + oy); ctx.lineTo(b[0] * sc + ox, b[1] * sc + oy); ctx.stroke();
+      ctx.restore();
+    }
     var i;
-    for (i = 1; i < pts.length; i++) seg(pts[i - 1], pts[i], 'rgba(112,178,230,0.16)', 1);          // faint full path
-    for (i = 1; i < done && i < pts.length; i++) seg(pts[i - 1], pts[i], '#46c6f5', 1.6);            // bright completed
-    var hd = pts[Math.min(done, pts.length - 1)];
-    ctx.fillStyle = '#9be8ff'; ctx.beginPath(); ctx.arc(hd[0] * sc + ox, hd[1] * sc + oy, 2.6, 0, Math.PI * 2); ctx.fill();
-    label.textContent = (streamPaused ? 'Paused · ' : 'Drawing · ') + streamPct + '%';
+    for (i = 1; i < pts.length; i++) seg(pts[i - 1], pts[i], 'rgba(112,178,230,0.18)', 1, !pts[i][3]);
+    for (i = 1; i <= completedSegs && i < pts.length; i++) seg(pts[i - 1], pts[i], pts[i][3] ? '#46c6f5' : '#f59e0b', pts[i][3] ? 1.8 : 1.3, !pts[i][3]);
+    if (activeSeg > 0 && activeSeg < pts.length) seg(pts[activeSeg - 1], pts[activeSeg], 'rgba(155,232,255,0.65)', 1.6, true);
+    var hdIdx = (activeSeg > 0) ? Math.max(0, activeSeg - 1) : completedSegs;
+    var hd = pts[Math.min(hdIdx, pts.length - 1)];
+    ctx.fillStyle = '#9be8ff'; ctx.beginPath(); ctx.arc(hd[0] * sc + ox, hd[1] * sc + oy, 3.0, 0, Math.PI * 2); ctx.fill();
+    var xyPct = totalSegs > 0 ? Math.round(100 * completedSegs / totalSegs) : streamPct;
+    if (streamPaused) label.textContent = 'Paused · ' + xyPct + '%';
+    else if (completedSegs === 0 && activeSeg < 0) label.textContent = streamPhase || 'Preparing…';
+    else if (streamPhase === 'Finishing move…') label.textContent = 'Finishing… ' + xyPct + '%';
+    else label.textContent = 'Drawing · ' + xyPct + '%';
   }
   setInterval(render, 250);
 })();
@@ -3472,5 +3560,16 @@ function buildDiagnosticReport(userText) {
     document.body.appendChild(a); a.click(); document.body.removeChild(a);
     setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
     showToast('Diagnostic report downloaded', 'success');
+  });
+})();
+(function () {
+  var b = document.getElementById('jog-motors-off');
+  if (!b) return;
+  b.addEventListener('click', async function () {
+    if (streamActive) { showToast('Stop the active draw before releasing motors', 'error'); return; }
+    try {
+      await apiPost('/gcode', 'M18', true);
+      showToast('Motors released (M18) — support robot, position by hand, then click Apply', 'success');
+    } catch (e) { showToast('Release motors failed: ' + e.message, 'error'); }
   });
 })();
