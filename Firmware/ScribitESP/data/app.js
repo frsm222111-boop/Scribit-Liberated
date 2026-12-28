@@ -1626,7 +1626,15 @@ function maxFitDim() {
 document.addEventListener('click', function (e) {
   var b = e.target.closest('.fit-btn'); if (!b) return;
   var inp = document.getElementById(b.dataset.target); if (!inp) return;
-  var d = maxFitDim(); inp.value = d; inp.dispatchEvent(new Event('input'));
+  var d = maxFitDim();
+  if (b.dataset.target === 'text-size' && typeof window._textAspectRatio === 'function') {
+    var A = calibMM.anchor, p = calcPosition(A, calibMM.left, calibMM.right);
+    var maxW = 2 * Math.min(p.x - 20, (A - 20) - p.x, calibMM.canvasW > 0 ? calibMM.canvasW / 2 : Infinity);
+    var maxH = 2 * Math.min(p.y - 40, calibMM.canvasH > 0 ? calibMM.canvasH / 2 : Infinity);
+    var ratio = Math.max(0.25, window._textAspectRatio());
+    d = Math.max(20, Math.floor(Math.min(maxH * 0.88, (maxW * 0.88) / ratio)));
+  }
+  inp.value = d; inp.dispatchEvent(new Event('input'));
   showToast('Fit to wall: ' + d + ' mm', 'success');
 });
 
@@ -2273,7 +2281,7 @@ calibApplyBtn.addEventListener('click', function () {
 
   function renderText() {
     var lines = (input.value || '').split('\n');
-    var px = 80, lh = Math.round(px * 1.3), pad = 8;
+    var px = 160, lh = Math.round(px * 1.3), pad = 16;
     var meas = document.createElement('canvas').getContext('2d');
     var font = (boldEl.checked ? 'bold ' : '') + px + 'px ' + fontSel.value;
     meas.font = font;
@@ -2292,8 +2300,21 @@ calibApplyBtn.addEventListener('click', function () {
   }
   function darkAt(x, y) { return gray[y * W + x] < 128; }
 
+  function rdpSimplify(pts, eps) {
+    if (pts.length <= 2) return pts;
+    var dmax = 0, idx = 0, a = pts[0], b = pts[pts.length - 1];
+    var dx = b[0] - a[0], dy = b[1] - a[1], len2 = dx * dx + dy * dy;
+    for (var i = 1; i < pts.length - 1; i++) {
+      var p = pts[i], d;
+      if (len2 < 1e-9) d = Math.hypot(p[0] - a[0], p[1] - a[1]);
+      else { var t = Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2)); d = Math.hypot(p[0] - (a[0] + t * dx), p[1] - (a[1] + t * dy)); }
+      if (d > dmax) { dmax = d; idx = i; }
+    }
+    if (dmax > eps) return rdpSimplify(pts.slice(0, idx + 1), eps).slice(0, -1).concat(rdpSimplify(pts.slice(idx), eps));
+    return [a, b];
+  }
   function fill() {
-    var polys = [], spacing = 2, cur = null, prevEnd = null, dir = 1;
+    var polys = [], spacing = 6, cur = null, prevEnd = null, dir = 1;
     for (var y = 0; y < H; y += spacing) {
       var runs = [], x = 0;
       while (x < W) { if (darkAt(x, y)) { var x0 = x; while (x < W && darkAt(x, y)) x++; runs.push([x0, x - 1]); } else x++; }
@@ -2301,7 +2322,7 @@ calibApplyBtn.addEventListener('click', function () {
       if (dir < 0) runs.reverse();
       for (var ri = 0; ri < runs.length; ri++) {
         var r = runs[ri], a = [dir > 0 ? r[0] : r[1], y], b = [dir > 0 ? r[1] : r[0], y];
-        if (cur && prevEnd && Math.abs(prevEnd[0] - a[0]) <= spacing + 1) cur.push(a, b);
+        if (cur && prevEnd && Math.abs(prevEnd[0] - a[0]) <= spacing * 2) cur.push(a, b);
         else { if (cur) polys.push(cur); cur = [a, b]; }
         prevEnd = b;
       }
@@ -2311,13 +2332,43 @@ calibApplyBtn.addEventListener('click', function () {
     return polys;
   }
   function outline() {
-    var edge = new Uint8Array(W * H), polys = [];
-    for (var y = 1; y < H - 1; y++) for (var x = 1; x < W - 1; x++) {
-      var gx = -gray[(y-1)*W+x-1]-2*gray[y*W+x-1]-gray[(y+1)*W+x-1]+gray[(y-1)*W+x+1]+2*gray[y*W+x+1]+gray[(y+1)*W+x+1];
-      var gy = -gray[(y-1)*W+x-1]-2*gray[(y-1)*W+x]-gray[(y-1)*W+x+1]+gray[(y+1)*W+x-1]+2*gray[(y+1)*W+x]+gray[(y+1)*W+x+1];
-      if (Math.sqrt(gx*gx + gy*gy) > 100) edge[y*W+x] = 1;
+    var stride = 2 * W + 2, nextMap = Object.create(null), edgePos = Object.create(null), ISO = 128;
+    function interp(v1, v2) { var dv = v2 - v1; if (Math.abs(dv) < 1e-6) return 0.5; return Math.max(0.05, Math.min(0.95, (ISO - v1) / dv)); }
+    function addSeg(ka, pxA, pyA, kb, pxB, pyB) {
+      if (!edgePos[ka]) edgePos[ka] = [pxA, pyA];
+      if (!edgePos[kb]) edgePos[kb] = [pxB, pyB];
+      if (!nextMap[ka]) nextMap[ka] = [kb]; else nextMap[ka].push(kb);
     }
-    for (var yy = 0; yy < H; yy++) { var xx = 0; while (xx < W) { if (edge[yy*W+xx]) { var x0 = xx; while (xx < W && edge[yy*W+xx]) xx++; polys.push([[x0, yy], [xx - 1, yy]]); } else xx++; } }
+    var MS = { 1:[[3,2]], 2:[[2,1]], 3:[[3,1]], 4:[[1,0]], 5:[[3,0],[1,2]], 6:[[2,0]], 7:[[3,0]], 8:[[0,3]], 9:[[0,2]], 10:[[0,1],[2,3]], 11:[[0,1]], 12:[[1,3]], 13:[[1,2]], 14:[[2,3]] };
+    for (var y = 0; y < H - 1; y++) {
+      var row0 = y * W, row1 = (y + 1) * W;
+      for (var x = 0; x < W - 1; x++) {
+        var g0 = gray[row0 + x], g1 = gray[row0 + x + 1], g2 = gray[row1 + x + 1], g3 = gray[row1 + x];
+        var c = (g0 < ISO ? 8 : 0) | (g1 < ISO ? 4 : 0) | (g2 < ISO ? 2 : 0) | (g3 < ISO ? 1 : 0);
+        var segs = MS[c]; if (!segs) continue;
+        var ek = [(2*y)*stride+(2*x+1), (2*y+1)*stride+(2*x+2), (2*y+2)*stride+(2*x+1), (2*y+1)*stride+(2*x)];
+        var pxE = [x + interp(g0, g1), x + 1, x + interp(g3, g2), x];
+        var pyE = [y, y + interp(g1, g2), y + 1, y + interp(g0, g3)];
+        for (var si = 0; si < segs.length; si++) { var a = segs[si][0], b = segs[si][1]; addSeg(ek[a], pxE[a], pyE[a], ek[b], pxE[b], pyE[b]); }
+      }
+    }
+    var polys = [], keys = Object.keys(nextMap);
+    for (var ki = 0; ki < keys.length; ki++) {
+      var startK = Number(keys[ki]);
+      while (nextMap[startK] && nextMap[startK].length) {
+        var chain = [startK], curK = nextMap[startK].pop(), guard = 0;
+        while (curK !== undefined && guard++ < 80000) {
+          chain.push(curK); if (curK === startK) break;
+          var arr = nextMap[curK]; if (!arr || !arr.length) break;
+          curK = arr.pop();
+        }
+        if (chain.length < 6) continue;
+        var pts = chain.map(function (k) { return edgePos[k] || [(k % stride) * 0.5, Math.floor(k / stride) * 0.5]; });
+        var closed = (chain[0] === chain[chain.length - 1]);
+        var simp = (closed && pts.length > 4) ? rdpSimplify(pts.slice(0, Math.floor(pts.length/2) + 1), 0.35).slice(0, -1).concat(rdpSimplify(pts.slice(Math.floor(pts.length/2)), 0.35)) : rdpSimplify(pts, 0.35);
+        if (simp.length >= 3) polys.push(simp);
+      }
+    }
     return polys;
   }
 
@@ -2333,6 +2384,7 @@ calibApplyBtn.addEventListener('click', function () {
     info.innerHTML = 'Strokes: <b>' + polylines.length + '</b><br>Height: <b>' + (parseFloat(sizeInput.value) || 120).toFixed(0) + '</b> mm';
   }
 
+  window._textAspectRatio = function () { return (W > 0 && H > 0) ? (W / H) : 1; };
   function toSVG() {
     var size = parseFloat(sizeInput.value) || 120, sc = size / H, col = penColor(penPick.slot());   // text height -> size mm
     var s = '<svg xmlns="http://www.w3.org/2000/svg" width="' + (W*sc).toFixed(1) + '" height="' + (H*sc).toFixed(1) + '">';
