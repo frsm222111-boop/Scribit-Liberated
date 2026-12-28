@@ -1289,11 +1289,63 @@ function endPainting() {
 document.addEventListener('mouseup', endPainting);
 document.addEventListener('touchend', endPainting);
 
+function _sanitizeSvgInto(wrap, rawSvg) {
+  while (wrap.firstChild) wrap.removeChild(wrap.firstChild);
+  if (!rawSvg) return null;
+  if (/<!\s*(?:DOCTYPE|ENTITY|ELEMENT|ATTLIST)/i.test(rawSvg)) return null;
+  var doc = new DOMParser().parseFromString(rawSvg, 'image/svg+xml');
+  var srcSvg = doc.querySelector('svg');
+  if (!srcSvg || doc.querySelector('parsererror')) return null;
+  var NS = 'http://www.w3.org/2000/svg';
+  var ALLOWED_TAGS = { svg:1, g:1, path:1, line:1, polyline:1, polygon:1, rect:1, circle:1, ellipse:1 };
+  var ALLOWED_ATTRS = {
+    viewBox:1, d:1, x:1, y:1, x1:1, y1:1, x2:1, y2:1, cx:1, cy:1, r:1, rx:1, ry:1,
+    points:1, transform:1, fill:1, stroke:1, 'stroke-width':1, 'stroke-linecap':1,
+    'stroke-linejoin':1, 'stroke-opacity':1, 'fill-opacity':1, opacity:1, 'fill-rule':1
+  };
+  var DANGEROUS_VAL = /(?:javascript|vbscript|data)\s*:|expression\s*\(|url\s*\(/i;
+  var count = 0;
+  function cloneSafe(node) {
+    if (!node || node.nodeType !== 1 || ++count > 50000) return null;
+    var tag = (node.localName || node.tagName || '').toLowerCase();
+    if (!ALLOWED_TAGS[tag]) return null;
+    var el = document.createElementNS(NS, tag);
+    for (var i = 0; i < node.attributes.length; i++) {
+      var a = node.attributes[i];
+      var name = a.name;
+      if (/^on/i.test(name)) continue;
+      if (name === 'style') {
+        var sm = a.value.match(/(?:^|;)\s*(fill|stroke)\s*:\s*([#a-zA-Z0-9(),.\s%]+)(?=;|$)/gi) || [];
+        sm.forEach(function (decl) {
+          var parts = decl.replace(/^;/, '').split(':');
+          if (parts.length === 2 && !DANGEROUS_VAL.test(parts[1])) {
+            el.setAttribute(parts[0].trim().toLowerCase(), parts[1].trim());
+          }
+        });
+        continue;
+      }
+      var mapped = (name.toLowerCase() === 'viewbox') ? 'viewBox' : name.toLowerCase();
+      if (!ALLOWED_ATTRS[mapped]) continue;
+      if (DANGEROUS_VAL.test(a.value)) continue;
+      el.setAttribute(mapped, a.value);
+    }
+    for (var j = 0; j < node.childNodes.length; j++) {
+      var ch = cloneSafe(node.childNodes[j]);
+      if (ch) el.appendChild(ch);
+    }
+    return el;
+  }
+  var cleanSvg = cloneSafe(srcSvg);
+  if (!cleanSvg) return null;
+  wrap.appendChild(cleanSvg);
+  return cleanSvg;
+}
+
 function renderCaPreview() {
   var wrap = document.getElementById('ca-preview');
   if (!wrap || !uploadSvgText) return;
-  wrap.innerHTML = uploadSvgText;
-  var svg = wrap.querySelector('svg'); if (!svg) return;
+  var svg = _sanitizeSvgInto(wrap, uploadSvgText);
+  if (!svg) return;
   svg.removeAttribute('width'); svg.removeAttribute('height');
   svg.style.touchAction = 'none';   // let us drag-paint on touch screens without the page scrolling
   Array.prototype.forEach.call(svg.querySelectorAll('path'), function (el, idx) {
@@ -3351,7 +3403,16 @@ setInterval(pollStatus, 3000);
   document.getElementById('set-import').addEventListener('click', function () { document.getElementById('set-import-file').click(); });
   document.getElementById('set-import-file').addEventListener('change', async function (e) {
     var f = e.target.files && e.target.files[0]; if (!f) return;
-    try { var data = JSON.parse(await f.text()); Object.keys(data).forEach(function (k) { if (KEYS.indexOf(k) >= 0) localStorage.setItem(k, data[k]); }); showToast('Settings imported — reloading…', 'success'); setTimeout(function () { location.reload(); }, 800); }
+    try {
+      var data = JSON.parse(await f.text());
+      if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('bad');
+      Object.keys(data).forEach(function (k) {
+        if (KEYS.indexOf(k) < 0 || typeof data[k] !== 'string') return;
+        localStorage.setItem(k, data[k]);
+      });
+      showToast('Settings imported — reloading…', 'success');
+      setTimeout(function () { location.reload(); }, 800);
+    }
     catch (err) { showToast('Invalid settings file', 'error'); }
   });
   document.getElementById('set-reset').addEventListener('click', function () {
@@ -3473,4 +3534,11 @@ function buildDiagnosticReport(userText) {
     setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
     showToast('Diagnostic report downloaded', 'success');
   });
+})();
+// CSP-safe drop-zone click bindings (replaces inline onclick attributes)
+(function () {
+  var dz = document.getElementById('drop-zone'), fi = document.getElementById('file-input');
+  if (dz && fi) dz.addEventListener('click', function () { fi.click(); });
+  var idz = document.getElementById('img-drop'), ifi = document.getElementById('img-input');
+  if (idz && ifi) idz.addEventListener('click', function () { ifi.click(); });
 })();
